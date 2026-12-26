@@ -69,6 +69,21 @@ public final class SubscriptionStore {
         saveGroups(prefs(context), groups);
     }
 
+    /** Opening the editor or renaming a group must not replace its saved URLs with catalog entries. */
+    public static List<BoardDefinition> selectedBoards(List<BoardDefinition> existing,
+                                                        List<BoardDefinition> catalog,
+                                                        Set<String> selectedKeys) {
+        List<BoardDefinition> result = new ArrayList<>();
+        Set<String> remaining = new HashSet<>(selectedKeys);
+        for (BoardDefinition board : existing) {
+            if (remaining.remove(board.key())) { result.add(board); }
+        }
+        for (BoardDefinition board : catalog) {
+            if (remaining.remove(board.key())) { result.add(board); }
+        }
+        return result;
+    }
+
     static void saveGroups(SharedPreferences prefs, List<SubscriptionGroup> groups) {
         JSONArray array = new JSONArray();
         try {

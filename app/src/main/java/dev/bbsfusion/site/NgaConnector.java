@@ -282,7 +282,7 @@ public final class NgaConnector implements ForumConnector {
                     && parsedContent.replyContext.isEmpty()) {
                 continue;
             }
-            String author = authorFromPostJson(item, json, posts.size());
+            String author = authorFromPostJson(item, json);
             String avatarUrl = avatarFromPostJson(item, json);
             String meta = postMetaFromApiPost(item);
             int floorNumber = apiFloorNumber(item);
@@ -319,8 +319,12 @@ public final class NgaConnector implements ForumConnector {
         int reportedPage = json.optInt("currentPage", pageNumber);
         int actualPage = reportedPage > 0 ? reportedPage : pageNumber;
         // Preserve server clamping for jumps; callers must not append an already loaded page.
-        return new TopicDetail(title, url, posts, actualPage,
-                hasMoreApiPages(json, actualPage, result.length()), apiLastPage(json),
+        int lastPage = apiLastPage(json);
+        // Older responses may omit pagination metadata. When it is available,
+        // use one source of truth for both the page count and the next button.
+        boolean hasMore = result.length() > 0 && (lastPage > 0
+                ? actualPage < lastPage : result.length() >= 20);
+        return new TopicDetail(title, url, posts, actualPage, hasMore, lastPage,
                 apiPageSize(json, result, actualPage));
     }
 
@@ -358,24 +362,6 @@ public final class NgaConnector implements ForumConnector {
             }
         }
         return (int) size;
-    }
-
-    private static boolean hasMoreApiPages(JSONObject root, int page, int receivedCount) {
-        if (receivedCount == 0) {
-            return false;
-        }
-        long totalPages = root.optLong("totalPage", -1L);
-        if (totalPages >= 0L) {
-            return page < totalPages;
-        }
-        long rows = root.optLong("vrows", -1L);
-        long perPage = root.optLong("perPage", 0L);
-        if (rows >= 0L && perPage > 0L) {
-            long pages = rows == 0L ? 0L : (rows - 1L) / perPage + 1L;
-            return page < pages;
-        }
-        // Older responses may omit pagination metadata.
-        return receivedCount >= 20;
     }
 
     private List<BoardDefinition> fetchCategoryBoards() throws IOException {
@@ -542,7 +528,7 @@ public final class NgaConnector implements ForumConnector {
         return end > start ? url.substring(start, end) : "";
     }
 
-    static String authorFromPostJson(JSONObject item, JSONObject root, int index) {
+    static String authorFromPostJson(JSONObject item, JSONObject root) {
         String author = authorFromUserObject(item.optJSONObject("author"));
         if (!author.isEmpty()) {
             return author;
@@ -573,7 +559,7 @@ public final class NgaConnector implements ForumConnector {
             }
         }
 
-        return "楼层 " + (index + 1);
+        return "未知作者";
     }
 
     static String avatarFromPostJson(JSONObject item, JSONObject root) {

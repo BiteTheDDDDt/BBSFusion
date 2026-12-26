@@ -22,19 +22,23 @@ This project is not affiliated with, endorsed by, or sponsored by S1, NGA, V2EX,
 ## Current Features
 
 - S1, NGA, V2EX, and Linux.do topic list aggregation.
-- Local subscription groups.
+- Local subscription groups under "板块配置". Tap a group to load it for the first time, or use "加载帖子" or "刷新". Opening or returning to the home screen does not refresh the feed.
 - Searchable board directories with site filters and local caching.
 - Incremental group pagination, with existing topics preserved when a refresh fails.
-- Original-site login through WebView cookies.
+- If S1 requests verification, tap the prompt to open the original site. Return and tap "刷新" after completing verification. Other forums in the group can still load.
+- Per-forum sign-in and local cookie management under "会话管理". After signing in through WebView, return to the list and tap "刷新".
 - Native topic detail view with usernames, avatars, and inline images.
+- Poll options and available results for supported S1 and Linux.do polls. Use "在原站查看投票" to open the poll on the forum.
+- "跳转" opens the first post (floor 1), a numbered post, or the last post when the forum provides enough information. The app distinguishes the last loaded post from a confirmed end of the thread.
 - Reading-position restoration on rotation, page retry, and bounded image caching.
 - Original-site file selection, browser handoff, and Android 16 back navigation.
 - Local-only preferences through Android storage.
+- Manual updates under "版本更新". Tap "检查更新" to compare with the latest stable release, or "GitHub 发布页" to open the [APK download page](https://github.com/BiteTheDDDDt/BBSFusion/releases/latest) in an external browser.
 
 Notes:
 
 - V2EX uses the older public JSON endpoints for anonymous reading. API 2.0 requires a Personal Access Token and is not used by default.
-- Linux.do is Discourse-based. The connector uses Discourse JSON endpoints when available and falls back to crawler HTML. If the site returns a network or anti-abuse challenge, use "原站登录" or read through the original WebView.
+- Linux.do is Discourse-based. The connector uses Discourse JSON endpoints when available and can fall back to RSS or HTML. If the site requires verification, sign in through "会话管理" or open the topic with "原站".
 
 ## Requirements
 

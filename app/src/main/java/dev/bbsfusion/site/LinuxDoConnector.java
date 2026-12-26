@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -265,11 +266,13 @@ public final class LinuxDoConnector implements ForumConnector {
                 continue;
             }
 
-            long sortTimeMillis = parseInstantMillis(firstNonEmpty(
-                    item.optString("bumped_at", ""),
-                    item.optString("last_posted_at", ""),
-                    item.optString("created_at", "")
-            ));
+            long sortTimeMillis = parseInstantMillis(item.optString("bumped_at", ""));
+            if (sortTimeMillis <= 0L) {
+                sortTimeMillis = parseInstantMillis(item.optString("last_posted_at", ""));
+            }
+            if (sortTimeMillis <= 0L) {
+                sortTimeMillis = parseInstantMillis(item.optString("created_at", ""));
+            }
             String label = board.sourceLabel;
             if ("latest".equals(board.boardId)) {
                 String categoryName = categories.get(item.optInt("category_id", -1));
@@ -282,7 +285,10 @@ public final class LinuxDoConnector implements ForumConnector {
             if (sortTimeMillis > 0L) {
                 meta += " · " + TIME_FORMATTER.format(Instant.ofEpochMilli(sortTimeMillis));
             }
-            int replies = item.optInt("reply_count", item.optInt("posts_count", 1) - 1);
+            // Discourse counts all posts including the opener in posts_count.
+            // reply_count is maintained separately and may be smaller.
+            int postCount = item.optInt("posts_count", 0);
+            int replies = postCount > 0 ? postCount - 1 : item.optInt("reply_count", -1);
             if (replies >= 0) {
                 meta += " · " + replies + " 回复";
             }
@@ -425,8 +431,8 @@ public final class LinuxDoConnector implements ForumConnector {
             return new TopicDetail(title.isEmpty() ? "帖子详情" : title, url, posts, pageNumber, false);
         }
 
-        for (JsonPost jsonPost : sortedJsonPosts(array)) {
-            Post post = postFromJson(jsonPost.item, posts.size() + 1);
+        for (JSONObject item : sortedJsonPosts(array)) {
+            Post post = postFromJson(item);
             if (post != null) {
                 posts.add(post);
             }
@@ -449,14 +455,12 @@ public final class LinuxDoConnector implements ForumConnector {
                 continue;
             }
             ParsedContent content = parsedCooked(contentElement.html());
-            if (content.text.isEmpty() && content.imageUrls.isEmpty()
-                    && content.inlineImages.isEmpty() && content.replyContext.isEmpty()
-                    && content.polls.isEmpty()) {
+            if (content.isEmpty()) {
                 continue;
             }
             String author = clean(firstText(container, ".creator a", ".names a", "a[href^=/u/]"));
             if (author.isEmpty()) {
-                author = "楼层 " + (posts.size() + 1);
+                author = "未知作者";
             }
             String avatar = "";
             Element avatarElement = container.selectFirst("img.avatar[src], img[src*=user_avatar]");
@@ -483,10 +487,7 @@ public final class LinuxDoConnector implements ForumConnector {
         List<Post> posts = new ArrayList<>();
         Set<String> seenItems = new HashSet<>();
 
-        ParsedContent topicDescription = parsedRssDescription(
-                firstText(document, "channel > description"),
-                url
-        );
+        ParsedContent topicDescription = parsedRssDescription(firstText(document, "channel > description"));
         Post descriptionPost = new Post(
                 "主题",
                 "",
@@ -504,16 +505,16 @@ public final class LinuxDoConnector implements ForumConnector {
             if (!itemKey.isEmpty() && !seenItems.add(itemKey)) {
                 continue;
             }
-            ParsedContent content = parsedRssDescription(firstText(item, "description"), url);
-            if (content.text.isEmpty() && content.imageUrls.isEmpty() && content.polls.isEmpty()) {
+            ParsedContent content = parsedRssDescription(firstText(item, "description"));
+            if (content.isEmpty()) {
                 continue;
             }
             String author = firstNonEmpty(
                     firstText(item, "dc\\:creator", "dc|creator", "creator", "author"),
-                    "楼层 " + (posts.size() + 1)
+                    "未知作者"
             );
             String meta = postMetaFromRssDate(firstText(item, "pubDate"));
-            addRssPostIfPresent(posts, new Post(
+            posts.add(new Post(
                     author,
                     "",
                     meta,
@@ -530,15 +531,14 @@ public final class LinuxDoConnector implements ForumConnector {
         boolean descriptionAlreadyPresent = false;
         for (Post post : posts) {
             if (clean(post.content).equals(clean(descriptionPost.content))
+                    && post.replyContext.equals(descriptionPost.replyContext)
                     && post.imageUrls.equals(descriptionPost.imageUrls)
                     && samePolls(post.polls, descriptionPost.polls)) {
                 descriptionAlreadyPresent = true;
                 break;
             }
         }
-        if (!descriptionAlreadyPresent && (!descriptionPost.content.isEmpty()
-                || !descriptionPost.imageUrls.isEmpty() || !descriptionPost.replyContext.isEmpty()
-                || !descriptionPost.polls.isEmpty())) {
+        if (!descriptionAlreadyPresent && !topicDescription.isEmpty()) {
             posts.add(0, descriptionPost);
         }
         return new TopicDetail(title.isEmpty() ? "帖子详情" : title, url, posts);
@@ -653,33 +653,38 @@ public final class LinuxDoConnector implements ForumConnector {
         return count == 0 ? 0 : (count - 1) / POSTS_PAGE_SIZE + 1;
     }
 
-    private static List<JsonPost> sortedJsonPosts(JSONArray array) {
-        List<JsonPost> posts = new ArrayList<>();
+    private static List<JSONObject> sortedJsonPosts(JSONArray array) {
+        List<JSONObject> posts = new ArrayList<>();
+        List<JSONObject> numbered = new ArrayList<>();
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.optJSONObject(i);
             if (item != null) {
-                posts.add(new JsonPost(item, i));
+                posts.add(item);
+                if (item.optInt("post_number", 0) > 0) {
+                    numbered.add(item);
+                }
             }
         }
-        Collections.sort(posts, (left, right) -> {
-            int leftNumber = left.item.optInt("post_number", 0);
-            int rightNumber = right.item.optInt("post_number", 0);
-            if (leftNumber > 0 && rightNumber > 0 && leftNumber != rightNumber) {
-                return Integer.compare(leftNumber, rightNumber);
+        // Leave unnumbered rows in place. Switching between floor and input
+        // index in the same comparator would violate transitivity.
+        numbered.sort(Comparator.comparingInt(item -> item.optInt("post_number")));
+        int next = 0;
+        for (int i = 0; i < posts.size(); i++) {
+            if (posts.get(i).optInt("post_number", 0) > 0) {
+                posts.set(i, numbered.get(next++));
             }
-            return Integer.compare(left.index, right.index);
-        });
+        }
         return posts;
     }
 
-    private static Post postFromJson(JSONObject item, int fallbackNumber) {
-        String cooked = item.optString("cooked", "");
+    private static Post postFromJson(JSONObject item) {
+        String cooked = item.isNull("cooked") ? "" : item.optString("cooked", "");
         ParsedContent content = parsedCooked(cooked);
         List<Poll> polls = parsedPollsFromJson(item.optJSONArray("polls"), cooked);
         if (polls.isEmpty()) {
             polls = content.polls;
         }
-        if (content.text.isEmpty() && content.imageUrls.isEmpty() && polls.isEmpty()) {
+        if (content.isEmpty() && polls.isEmpty()) {
             return null;
         }
         String replyContext = content.replyContext;
@@ -687,13 +692,12 @@ public final class LinuxDoConnector implements ForumConnector {
         if (replyContext.isEmpty() && replyTo > 0) {
             replyContext = "回复 " + replyTo + "楼";
         }
-        int postNumber = item.optInt("post_number", fallbackNumber);
         return new Post(
                 firstNonEmpty(
                         item.optString("display_username", ""),
                         item.optString("username", ""),
                         item.optString("name", ""),
-                        "楼层 " + Math.max(1, postNumber)
+                        "未知作者"
                 ),
                 discourseAvatar(item.optString("avatar_template", "")),
                 postMeta(item),
@@ -1004,31 +1008,16 @@ public final class LinuxDoConnector implements ForumConnector {
         return true;
     }
 
-    private static ParsedContent parsedRssDescription(String html, String topicUrl) {
+    private static ParsedContent parsedRssDescription(String html) {
         Document document = Jsoup.parse(html == null ? "" : html, BASE_URL + "/");
-        String topicId = topicIdFromUrl(topicUrl);
         for (Element anchor : document.select("a[href]")) {
-            String text = clean(anchor.text()).toLowerCase();
-            String hrefTopicId = topicIdFromUrl(anchor.attr("href"));
-            boolean readFullTopicLink = text.contains("阅读完整话题")
-                    || text.contains("read full topic")
-                    || text.contains("read full discussion");
-            if (readFullTopicLink || (!topicId.isEmpty() && topicId.equals(hrefTopicId))) {
+            String text = clean(anchor.text()).toLowerCase(Locale.ROOT);
+            if (text.equals("阅读完整话题") || text.equals("read full topic")
+                    || text.equals("read full discussion")) {
                 anchor.remove();
             }
         }
         return parsedCooked(document.body().html());
-    }
-
-    private static void addRssPostIfPresent(
-            List<Post> posts,
-            Post post
-    ) {
-        String contentKey = clean(post.content);
-        if (contentKey.isEmpty() && post.imageUrls.isEmpty() && post.polls.isEmpty()) {
-            return;
-        }
-        posts.add(post);
     }
 
     private static String extractReplyContext(Document document) {
@@ -1057,7 +1046,7 @@ public final class LinuxDoConnector implements ForumConnector {
                         + " " + image.attr("class")
                         + " " + image.attr("alt")
                         + " " + image.attr("title")
-        ).toLowerCase();
+        ).toLowerCase(Locale.ROOT);
         return value.contains("emoji")
                 || value.contains("emoticon")
                 || value.contains("twemoji")
@@ -1197,6 +1186,11 @@ public final class LinuxDoConnector implements ForumConnector {
         final List<Post.InlineImage> inlineImages;
         final List<Poll> polls;
 
+        boolean isEmpty() {
+            return text.isEmpty() && replyContext.isEmpty() && imageUrls.isEmpty()
+                    && inlineImages.isEmpty() && polls.isEmpty();
+        }
+
         ParsedContent(
                 String text,
                 String replyContext,
@@ -1209,16 +1203,6 @@ public final class LinuxDoConnector implements ForumConnector {
             this.imageUrls = imageUrls;
             this.inlineImages = inlineImages;
             this.polls = polls;
-        }
-    }
-
-    private static final class JsonPost {
-        final JSONObject item;
-        final int index;
-
-        JsonPost(JSONObject item, int index) {
-            this.item = item;
-            this.index = index;
         }
     }
 }

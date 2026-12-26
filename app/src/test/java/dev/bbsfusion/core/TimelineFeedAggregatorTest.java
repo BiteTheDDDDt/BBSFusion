@@ -11,9 +11,39 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public final class TimelineFeedAggregatorTest {
+    @Test
+    public void verificationStopsOnlyThatSiteUntilExplicitRetry() {
+        BoardDefinition first = board("s1", "157");
+        BoardDefinition second = board("s1", "75");
+        BoardDefinition other = board("v2ex", "all");
+        TimelineFeedAggregator.Session session =
+                TimelineFeedAggregator.newSession(Arrays.asList(first, second, other));
+        List<BoardDefinition> calls = new ArrayList<>();
+        TimelineFeedAggregator.Result partial = session.load((board, page) -> {
+            calls.add(board);
+            if (board == first) { throw new SiteVerificationRequired(); }
+            return topics(board.siteId, 100);
+        }, 1, 2, 10);
+        assertEquals(Arrays.asList(first, other), calls);
+        assertEquals("s1", partial.verificationSiteId);
+        assertEquals(1, partial.failures.size());
+        assertEquals("v2ex", partial.topics.get(0).siteId);
+        assertTrue(partial.hasMore);
+
+        FakeFetcher retry = new FakeFetcher().page(first, 1, topics("s1", 100))
+                .page(second, 1, topics("s1", 100));
+        TimelineFeedAggregator.Result complete = session.load(retry, 1, 2, 10);
+        assertEquals(Arrays.asList(1, 1), retry.requestedPages);
+        assertEquals(1, retry.calls(first));
+        assertEquals(1, retry.calls(second));
+        assertTrue(complete.failures.isEmpty());
+        assertNull(complete.verificationSiteId);
+    }
+
     @Test
     public void extendsSourceThatBlocksTheTimelineWatermark() {
         BoardDefinition s1 = board("s1", "157");
@@ -149,6 +179,38 @@ public final class TimelineFeedAggregatorTest {
     }
 
     @Test
+    public void failingSecondPageDoesNotHideReadableTopicsFromOtherBoards() {
+        BoardDefinition s1 = board("s1", "157");
+        BoardDefinition nga = board("nga", "-7");
+        TimelineFeedAggregator.Session session = TimelineFeedAggregator.newSession(Arrays.asList(s1, nga));
+        List<String> calls = new ArrayList<>();
+        TimelineFeedAggregator.Result partial = session.load((board, page) -> {
+            calls.add(board.siteId + page);
+            if (board == s1) {
+                if (page == 2) { throw new java.io.IOException("offline"); }
+                return topics("s1", 120, 110);
+            }
+            return page == 1 ? topics("nga", 100, 90) : topics("nga", 80, 70);
+        }, 5, 2, 6);
+
+        assertEquals(Arrays.asList("s11", "nga1", "s12", "nga2"), calls);
+        assertEquals(Arrays.asList(minute(120), minute(110), minute(100), minute(90), minute(80), minute(70)),
+                times(partial.topics));
+        assertEquals(1, partial.failures.size());
+        assertTrue(partial.hasMore);
+
+        calls.clear();
+        TimelineFeedAggregator.Result recovered = session.load((board, page) -> {
+            calls.add(board.siteId + page);
+            return topics("s1", 105, 65);
+        }, 5, 2, 6);
+        assertEquals(Collections.singletonList("s12"), calls);
+        assertEquals(Arrays.asList(minute(120), minute(110), minute(105), minute(100), minute(90), minute(80)),
+                times(recovered.topics));
+        assertTrue(recovered.failures.isEmpty());
+    }
+
+    @Test
     public void explicitlyRetriesFailedPagesEvenWhenOtherSourcesAlreadyFilledTheTarget() {
         BoardDefinition s1 = board("s1", "157");
         BoardDefinition nga = board("nga", "-7");
@@ -210,6 +272,27 @@ public final class TimelineFeedAggregatorTest {
         assertEquals(2, fetcher.calls(nga));
         assertEquals(minute(103), result.watermarkMillis);
         assertTrue(result.hasMore);
+    }
+
+    @Test
+    public void s1BoardPaginationAndViewthreadVariantsKeepOneTopicWithNewestOriginalLink() {
+        BoardDefinition first = board("s1", "157");
+        BoardDefinition second = board("s1", "4");
+        TopicSummary old = new TopicSummary("s1", "old", "https://stage1st.com/2b/thread-123-1-1.html", "", 1);
+        TopicSummary moved = new TopicSummary("s1", "moved", "https://stage1st.com/2b/thread-123-1-2.html", "", 2);
+        TopicSummary newest = new TopicSummary("s1", "newest",
+                "https://stage1st.com/2b/forum.php?tid=123&mod=viewthread&page=1#post_1", "", 3);
+        FakeFetcher fetcher = new FakeFetcher()
+                .page(first, 1, Collections.singletonList(old))
+                .page(first, 2, Collections.singletonList(moved))
+                .page(second, 1, Collections.singletonList(newest));
+
+        TimelineFeedAggregator.Result result = TimelineFeedAggregator.load(
+                Arrays.asList(first, second), fetcher, 5, 3, 5);
+
+        assertEquals(Collections.singletonList(newest), result.topics);
+        assertEquals(2, fetcher.calls(first));
+        assertEquals(result.topics, FeedCachePolicy.updated(Arrays.asList(old, moved), result.topics, true));
     }
 
     @Test

@@ -13,10 +13,11 @@ import org.jsoup.nodes.TextNode;
 import org.jsoup.select.Elements;
 
 import java.net.URI;
-import java.time.LocalDate;
+import java.time.Clock;
 import java.time.DateTimeException;
-import java.time.LocalDateTime;
+import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.MonthDay;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -35,12 +36,12 @@ public final class ForumHtmlParsers {
     private static final Pattern S1_BOARD_ID = Pattern.compile("(?:fid=|forum-)(-?\\d+)");
     private static final Pattern NGA_BOARD_ID = Pattern.compile("(fid|stid)=(-?\\d+)");
     private static final Pattern FULL_TIME = Pattern.compile(
-            "(20\\d{2})[-/](\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::\\d{2})?"
+            "(20\\d{2})[-/](\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?"
     );
     private static final Pattern MONTH_DAY_TIME = Pattern.compile(
-            "(\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::\\d{2})?"
+            "(\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?"
     );
-    private static final Pattern CHINESE_DAY_TIME = Pattern.compile("(今天|昨天|前天)\\s*(\\d{1,2}):(\\d{2})");
+    private static final Pattern CHINESE_DAY_TIME = Pattern.compile("(今天|昨天|前天)\\s*(\\d{1,2}):(\\d{2})(?::(\\d{2}))?");
     private static final Pattern RELATIVE_TIME = Pattern.compile("(\\d+)\\s*(秒|分钟|小时|天)前");
 
     private ForumHtmlParsers() {
@@ -107,7 +108,8 @@ public final class ForumHtmlParsers {
             }
 
             String title = clean(titleAnchor.text());
-            if (title.length() < 4 || isNavigationText(title)) {
+            // An xst link in a thread row is a title even when it is only a few characters.
+            if (title.isEmpty()) {
                 continue;
             }
 
@@ -127,8 +129,13 @@ public final class ForumHtmlParsers {
 
             Elements byCells = row.select("td.by");
             String lastPostTime = "";
+            long sortTimeMillis = 0L;
             if (!byCells.isEmpty()) {
                 Element lastCell = byCells.last();
+                Element exact = lastCell.selectFirst("em [title]");
+                if (exact != null) {
+                    sortTimeMillis = parseTimeMillis(exact.attr("title"));
+                }
                 Element timeElement = lastCell.selectFirst("em a, em span");
                 if (timeElement == null) {
                     timeElement = lastCell.selectFirst("em");
@@ -137,7 +144,9 @@ public final class ForumHtmlParsers {
                     lastPostTime = clean(timeElement.text());
                 }
             }
-            long sortTimeMillis = parseTimeMillis(lastPostTime);
+            if (sortTimeMillis == 0L) {
+                sortTimeMillis = parseTimeMillis(lastPostTime);
+            }
             String repliesText = extractS1ReplyCount(row);
             topics.add(new TopicSummary(
                     siteId,
@@ -261,7 +270,7 @@ public final class ForumHtmlParsers {
                     continue;
                 }
                 posts.add(new Post(
-                        fallbackAuthor(posts.size()),
+                        "未知作者",
                         "",
                         "",
                         content.replyContext,
@@ -283,7 +292,7 @@ public final class ForumHtmlParsers {
             if (text.length() < 40 || !seenFallbackText.add(text)) {
                 continue;
             }
-            posts.add(new Post(fallbackAuthor(posts.size()), text));
+            posts.add(new Post("未知作者", text));
             if (posts.size() >= 20) {
                 break;
             }
@@ -309,26 +318,31 @@ public final class ForumHtmlParsers {
                     ".post_content",
                     ".content"
             });
-            if (contentElement == null) {
+            boolean pollOnly = contentElement == null;
+            if (pollOnly) {
+                // A poll-only opener may omit postmessage entirely. Use the form as
+                // its identity so nested desktop containers still produce one post.
+                contentElement = container.selectFirst("form#poll, form[name=poll]");
+            }
+            if (contentElement == null || seen.contains(contentElement)) {
                 continue;
             }
 
-            ParsedPostContent parsedContent = parsedPostContent(contentElement);
-            String content = parsedContent.text;
-            List<String> imageUrls = extractPostImages(contentElement);
             List<Poll> polls = PollParsers.discuzPolls(container, question);
+            ParsedPostContent parsedContent = pollOnly
+                    ? new ParsedPostContent("", "", Collections.emptyList()) : parsedPostContent(contentElement);
+            String content = parsedContent.text;
+            List<String> imageUrls = pollOnly ? Collections.emptyList() : extractPostImages(contentElement);
             if (content.isEmpty() && imageUrls.isEmpty()
                     && parsedContent.inlineImages.isEmpty() && parsedContent.replyContext.isEmpty()
                     && polls.isEmpty()) {
                 continue;
             }
-            if (!seen.add(contentElement)) {
-                continue;
-            }
+            seen.add(contentElement);
 
             String author = extractPostAuthor(container);
             if (author.isEmpty()) {
-                author = fallbackAuthor(posts.size());
+                author = "未知作者";
             }
             String avatarUrl = extractPostAvatar(container);
             String meta = extractPostMeta(container);
@@ -711,10 +725,6 @@ public final class ForumHtmlParsers {
         return null;
     }
 
-    private static String fallbackAuthor(int index) {
-        return "楼层 " + (index + 1);
-    }
-
     private static String extractTitle(Document document) {
         String[] selectors = {
                 "#thread_subject",
@@ -961,46 +971,40 @@ public final class ForumHtmlParsers {
     }
 
     static long parseTimeMillis(String text) {
+        return parseTimeMillis(text, Clock.system(FORUM_ZONE));
+    }
+
+    static long parseTimeMillis(String text, Clock clock) {
         try {
-            return parseValidTimeMillis(text);
+            return parseValidTimeMillis(text, clock.withZone(FORUM_ZONE));
         } catch (DateTimeException | NumberFormatException | ArithmeticException ignored) {
             return 0L;
         }
     }
 
-    private static long parseValidTimeMillis(String text) {
+    private static long parseValidTimeMillis(String text, Clock clock) {
         String value = clean(text);
         if (value.isEmpty()) {
             return 0L;
         }
 
-        ZoneId zone = FORUM_ZONE;
         Matcher full = FULL_TIME.matcher(value);
         if (full.find()) {
-            return millis(
-                    Integer.parseInt(full.group(1)),
-                    Integer.parseInt(full.group(2)),
-                    Integer.parseInt(full.group(3)),
-                    Integer.parseInt(full.group(4)),
-                    Integer.parseInt(full.group(5)),
-                    zone
-            );
+            LocalDate date = LocalDate.of(Integer.parseInt(full.group(1)),
+                    Integer.parseInt(full.group(2)), Integer.parseInt(full.group(3)));
+            return millis(date, full, 4);
         }
 
         Matcher chineseDay = CHINESE_DAY_TIME.matcher(value);
         if (chineseDay.find()) {
-            LocalDate date = LocalDate.now(zone);
+            LocalDate date = LocalDate.now(clock);
             String day = chineseDay.group(1);
             if ("昨天".equals(day)) {
                 date = date.minusDays(1);
             } else if ("前天".equals(day)) {
                 date = date.minusDays(2);
             }
-            LocalTime time = LocalTime.of(
-                    Integer.parseInt(chineseDay.group(2)),
-                    Integer.parseInt(chineseDay.group(3))
-            );
-            return LocalDateTime.of(date, time).atZone(zone).toInstant().toEpochMilli();
+            return millis(date, chineseDay, 2);
         }
 
         Matcher relative = RELATIVE_TIME.matcher(value);
@@ -1015,30 +1019,26 @@ public final class ForumHtmlParsers {
             } else if ("天".equals(unit)) {
                 millis = 86_400_000L;
             }
-            return Math.subtractExact(System.currentTimeMillis(), Math.multiplyExact(amount, millis));
+            return Math.subtractExact(clock.millis(), Math.multiplyExact(amount, millis));
         }
 
         Matcher monthDay = MONTH_DAY_TIME.matcher(value);
         if (monthDay.find()) {
-            LocalDate now = LocalDate.now(zone);
-            return millis(
-                    now.getYear(),
-                    Integer.parseInt(monthDay.group(1)),
-                    Integer.parseInt(monthDay.group(2)),
-                    Integer.parseInt(monthDay.group(3)),
-                    Integer.parseInt(monthDay.group(4)),
-                    zone
-            );
+            LocalDate today = LocalDate.now(clock);
+            MonthDay day = MonthDay.of(Integer.parseInt(monthDay.group(1)), Integer.parseInt(monthDay.group(2)));
+            // A December reply without a year must not sort ahead of January's new posts.
+            int year = day.isAfter(MonthDay.from(today)) ? today.getYear() - 1 : today.getYear();
+            return millis(LocalDate.of(year, day.getMonth(), day.getDayOfMonth()), monthDay, 3);
         }
 
         return 0L;
     }
 
-    private static long millis(int year, int month, int day, int hour, int minute, ZoneId zone) {
-        return LocalDateTime.of(year, month, day, hour, minute)
-                .atZone(zone)
-                .toInstant()
-                .toEpochMilli();
+    private static long millis(LocalDate date, Matcher match, int hourGroup) {
+        String seconds = match.group(hourGroup + 2);
+        LocalTime time = LocalTime.of(Integer.parseInt(match.group(hourGroup)),
+                Integer.parseInt(match.group(hourGroup + 1)), seconds == null ? 0 : Integer.parseInt(seconds));
+        return date.atTime(time).atZone(FORUM_ZONE).toInstant().toEpochMilli();
     }
 
     private static String metaWithTime(String sourceLabel, String timeText) {

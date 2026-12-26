@@ -10,6 +10,19 @@ public final class ForumHtmlParsersPollTest {
     private static final String URL = "https://stage1st.com/2b/thread-1-1-1.html";
 
     @Test
+    public void keepsOnePollWhenTheOpeningPostHasNoMessageElement() {
+        String html = "<div id='post_1'><table id='pid1'><tr><td><div class='pi'><strong>"
+                + "<a id='postnum1'>楼主</a></strong></div>" + poll() + "</td></tr></table></div>"
+                + "<div id='post_2'><div id='postmessage_2'>回复</div></div>";
+        TopicDetail detail = ForumHtmlParsers.extractTopic(Jsoup.parse(html, URL), URL);
+        assertEquals(2, detail.posts.size());
+        assertEquals(1, detail.posts.get(0).floorNumber);
+        assertEquals("", detail.posts.get(0).content);
+        assertEquals(1, detail.posts.get(0).polls.size());
+        assertEquals("回复", detail.posts.get(1).content);
+    }
+
+    @Test
     public void attachesSiblingPollToItsPostWithoutDuplicatingTheBodyOrReplies() {
         String html = "<h1>选哪个方案？</h1>"
                 + "<div class='plc' id='pid1'><div class='message'>"

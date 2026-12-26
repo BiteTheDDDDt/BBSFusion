@@ -1,10 +1,15 @@
 package dev.bbsfusion.site;
 
+import dev.bbsfusion.core.SiteVerificationRequired;
+
 import org.jsoup.Connection;
 import org.jsoup.Jsoup;
 import org.junit.Test;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,6 +24,15 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public final class NetworkClientTest {
+    @Test
+    public void distinguishesS1VerificationFromReadablePages() throws Exception {
+        String challenge = "<div id='captcha-element'></div>";
+        assertThrows(SiteVerificationRequired.class,
+                () -> NetworkClient.throwIfAccessBlocked(Jsoup.parse(challenge)));
+        NetworkClient.throwIfAccessBlocked(Jsoup.parse("<div id='postmessage_1'>正文</div>" + challenge));
+        NetworkClient.throwIfAccessBlocked(Jsoup.parse("<div id='threadlist'>帖子列表</div>" + challenge));
+    }
+
     @Test
     public void queryOnlyRedirectKeepsTheCurrentResourcePath() throws Exception {
         List<String> urls = new ArrayList<>();
@@ -48,6 +62,7 @@ public final class NetworkClientTest {
                 Jsoup.parse("<title>提示信息 - S1</title><div id='messagetext'>请登录后访问</div>")
         ));
         assertTrue(login.getMessage().startsWith("需要登录"));
+        assertTrue(login.getMessage().contains("会话管理"));
         IOException permission = assertThrows(IOException.class, () -> NetworkClient.throwIfAccessBlocked(
                 Jsoup.parse("<title>提示信息 - S1</title><div id='messagetext'>没有访问权限</div>")
         ));
@@ -55,6 +70,72 @@ public final class NetworkClientTest {
         assertThrows(IOException.class, () -> NetworkClient.throwIfAccessBlocked(Jsoup.parse(
                 "<title>登录 - S1</title><form><input type='password'></form>"
         )));
+    }
+
+    @Test
+    public void cancelledWorkerDoesNotStartFallbacksOrReadCookies() {
+        RecordingCookies cookies = new RecordingCookies();
+        try {
+            Thread.currentThread().interrupt();
+            assertThrows(InterruptedIOException.class, () -> NetworkClient.execute(
+                    "https://forum.test/board", null, false, "text/html", null, cookies,
+                    connection -> { throw new AssertionError("Unexpected request"); }));
+            assertTrue(cookies.requestedUrls.isEmpty());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void cancelledInFlightRequestClosesBodyAndStopsBeforeRedirectOrCookieWrite() {
+        for (int status : List.of(200, 302)) {
+            RecordingCookies cookies = new RecordingCookies();
+            BufferedInputStream body = emptyStream();
+            try {
+                assertThrows(InterruptedIOException.class, () -> NetworkClient.execute(
+                        "https://forum.test/board", null, false, "text/html", null, cookies,
+                        connection -> {
+                            Thread.currentThread().interrupt();
+                            return responseWithBody(status, "/next", body, "session=obsolete");
+                        }));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertEquals(1, cookies.requestedUrls.size());
+            assertTrue(cookies.savedHeaders.isEmpty());
+            assertThrows(IOException.class, body::read);
+        }
+    }
+
+    @Test
+    public void accessDenialIsNotReportedAsAVerificationOrTransportError() {
+        for (int status : List.of(401, 403, 429, 503)) {
+            IOException failure = assertThrows(IOException.class, () -> NetworkClient.execute(
+                    "https://forum.test/board", null, false, "text/html", null,
+                    new RecordingCookies(), connection -> response(status, null)));
+            assertFalse(failure instanceof SiteVerificationRequired);
+            assertEquals(status == 401 || status == 403, failure.getMessage().contains("会话管理"));
+            if (status != 401) { assertTrue(failure.getMessage().contains("HTTP " + status)); }
+            if (status == 403) { assertTrue(failure.getMessage().contains("拒绝访问")); }
+            if (status == 429) { assertTrue(failure.getMessage().contains("稍后")); }
+        }
+    }
+
+    @Test
+    public void closesErrorAndRedirectStreamsWithoutDecodingTheBody() {
+        BufferedInputStream redirect = emptyStream();
+        BufferedInputStream error = emptyStream();
+        int[] requests = {0};
+        IOException failure = assertThrows(IOException.class, () -> NetworkClient.execute(
+                "https://forum.test/board", null, false, "text/html", null, new RecordingCookies(),
+                connection -> ++requests[0] == 1 ? responseWithBody(302, "/next", redirect)
+                        : responseWithBody(503, null, error)));
+        assertTrue(failure.getMessage().contains("HTTP 503"));
+        assertEquals(2, requests[0]);
+        assertThrows(IOException.class, redirect::read);
+        assertThrows(IOException.class, error::read);
     }
 
     @Test
@@ -167,11 +248,20 @@ public final class NetworkClientTest {
     }
 
     private static Connection.Response response(int status, String location, String... setCookies) {
+        return responseWithBody(status, location, emptyStream(), setCookies);
+    }
+
+    private static BufferedInputStream emptyStream() {
+        return new BufferedInputStream(new ByteArrayInputStream(new byte[0]));
+    }
+
+    private static Connection.Response responseWithBody(int status, String location,
+            BufferedInputStream body, String... setCookies) {
         return (Connection.Response) Proxy.newProxyInstance(Connection.Response.class.getClassLoader(),
                 new Class<?>[]{Connection.Response.class}, (proxy, method, args) -> {
                     switch (method.getName()) {
                         case "statusCode": return status;
-                        case "body": return "";
+                        case "bodyStream": return body;
                         case "header": return "Location".equalsIgnoreCase((String) args[0]) ? location : null;
                         case "headers": return "Set-Cookie".equalsIgnoreCase((String) args[0])
                                 ? List.of(setCookies) : Collections.emptyList();

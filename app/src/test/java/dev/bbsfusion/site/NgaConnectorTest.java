@@ -15,6 +15,26 @@ import static org.junit.Assert.assertTrue;
 
 public final class NgaConnectorTest {
     @Test
+    public void zeroTotalPageFallsBackToRowsAndPageSize() throws Exception {
+        JSONObject root = apiPage(19).put("currentPage", 1).put("totalPage", 0)
+                .put("perPage", 20).put("vrows", 35);
+        dev.bbsfusion.core.TopicDetail detail = NgaConnector.parseTopicFromApi(
+                root, "https://bbs.nga.cn/read.php?tid=1", 1);
+        assertEquals(2, detail.lastPage);
+        assertTrue(detail.hasMore);
+    }
+
+    @Test
+    public void missingAuthorDoesNotInventPageLocalFloorInPlaceOfName() throws Exception {
+        JSONObject root = apiPage(1).put("currentPage", 2).put("totalPage", 2);
+        root.getJSONArray("result").getJSONObject(0).put("lou", 20);
+        dev.bbsfusion.core.TopicDetail detail = NgaConnector.parseTopicFromApi(
+                root, "https://bbs.nga.cn/read.php?tid=1", 2);
+        assertEquals(21, detail.posts.get(0).floorNumber);
+        assertEquals("未知作者", detail.posts.get(0).author);
+    }
+
+    @Test
     public void usesApiTopicTitleAndPageCountWhenFirstPageContainsNineteenPosts() throws Exception {
         JSONObject root = apiPage(19).put("tsubject", "真实接口的主题标题")
                 .put("subject", "兼容字段")
@@ -189,7 +209,7 @@ public final class NgaConnectorTest {
                         + "}"
         );
 
-        assertEquals("鸟身猪面像", NgaConnector.authorFromPostJson(item, new JSONObject(), 0));
+        assertEquals("鸟身猪面像", NgaConnector.authorFromPostJson(item, new JSONObject()));
         assertEquals(
                 "http://img.nga.178.com/avatars/user.jpg",
                 NgaConnector.avatarFromPostJson(item, new JSONObject())

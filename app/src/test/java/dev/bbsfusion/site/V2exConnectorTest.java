@@ -15,6 +15,45 @@ import static org.junit.Assert.assertTrue;
 
 public final class V2exConnectorTest {
     @Test
+    public void titleOnlyTopicKeepsTheOpeningFloorAndAuthor() throws Exception {
+        JSONObject topic = new JSONObject().put("title", "有没有推荐的书？")
+                .put("content_rendered", "").put("content", "").put("replies", 1)
+                .put("member", new JSONObject().put("username", "alice"));
+        TopicDetail detail = V2exConnector.parseTopic(topic, new JSONArray().put(
+                new JSONObject().put("content", "一本书")), "https://www.v2ex.com/t/1");
+        assertEquals(2, detail.posts.size());
+        assertEquals("alice", detail.posts.get(0).author);
+        assertEquals("", detail.posts.get(0).content);
+        assertEquals(1, detail.posts.get(0).floorNumber);
+        assertEquals(2, detail.posts.get(1).floorNumber);
+        assertEquals(1, detail.lastPage);
+    }
+
+    @Test
+    public void missingReplyBodiesDoNotCertifyAnEarlierFloorAsTheLastOne() throws Exception {
+        JSONObject topic = new JSONObject().put("title", "测试").put("replies", 2);
+        JSONArray replies = new JSONArray().put(new JSONObject().put("content", "第二楼"))
+                .put(new JSONObject().put("content", JSONObject.NULL));
+        TopicDetail detail = V2exConnector.parseTopic(topic, replies, "https://www.v2ex.com/t/1");
+        assertEquals(2, detail.posts.size());
+        assertEquals(0, detail.lastPage);
+    }
+
+    @Test
+    public void quoteAndImageOnlyRepliesDoNotRepeatTheRawMarkup() throws Exception {
+        JSONObject topic = new JSONObject().put("title", "测试").put("replies", 2);
+        JSONArray replies = new JSONArray()
+                .put(new JSONObject().put("content_rendered", "<blockquote>某段话</blockquote>"))
+                .put(new JSONObject().put("content_rendered", "<img src='/photo.jpg'>")
+                        .put("content", "![](/photo.jpg)"));
+        TopicDetail detail = V2exConnector.parseTopic(topic, replies, "https://www.v2ex.com/t/1");
+        assertEquals(3, detail.posts.size());
+        assertEquals("引用：某段话", detail.posts.get(1).replyContext);
+        assertEquals("", detail.posts.get(2).content);
+        assertEquals("https://www.v2ex.com/photo.jpg", detail.posts.get(2).imageUrls.get(0));
+    }
+
+    @Test
     public void retainsEveryReplyReturnedByTheApiBeyondEightyPosts() throws Exception {
         JSONObject topic = new JSONObject().put("title", "主题").put("content_rendered", "<p>主帖</p>");
         JSONArray replies = new JSONArray();

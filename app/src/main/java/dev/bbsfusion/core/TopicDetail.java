@@ -1,5 +1,6 @@
 package dev.bbsfusion.core;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -26,11 +27,15 @@ public final class TopicDetail {
             int lastPage, int pageSize) {
         this.title = title;
         this.url = url;
-        this.posts = Collections.unmodifiableList(posts);
+        this.posts = Collections.unmodifiableList(new ArrayList<>(posts));
         this.pageNumber = Math.max(1, pageNumber);
         this.hasMore = hasMore;
         this.lastPage = lastPage >= this.pageNumber && (!hasMore || lastPage > this.pageNumber)
                 ? lastPage : 0;
         this.pageSize = Math.max(0, pageSize);
+    }
+
+    public boolean isConfirmedLastPage() {
+        return !hasMore && lastPage == pageNumber && !posts.isEmpty();
     }
 }

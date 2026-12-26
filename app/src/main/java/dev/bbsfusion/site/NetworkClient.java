@@ -2,6 +2,7 @@ package dev.bbsfusion.site;
 
 import android.webkit.CookieManager;
 import dev.bbsfusion.core.HttpUrlResolver;
+import dev.bbsfusion.core.SiteVerificationRequired;
 
 import org.jsoup.Connection;
 import org.jsoup.Jsoup;
@@ -13,7 +14,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.util.Locale;
 import java.util.Map;
 
@@ -21,6 +25,7 @@ final class NetworkClient {
     private static final int TIMEOUT_MILLIS = 15000;
     private static final int MAX_BODY_SIZE = 3 * 1024 * 1024;
     private static final int MAX_REDIRECTS = 8;
+    private static final String LOGIN_REQUIRED = "需要登录：请在首页的“会话管理”中登录对应论坛，再返回刷新。";
     private static final String USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36 BBSFusion/0.1";
@@ -74,12 +79,12 @@ final class NetworkClient {
         );
 
         try {
-            JSONObject json = new JSONObject(response.body());
+            JSONObject json = new JSONObject(response.readBody());
             int code = json.optInt("code", 0);
             if (code != 0) {
                 String message = json.optString("msg", "接口返回错误");
                 if (message.contains("未登录")) {
-                    throw new IOException("需要登录：请点“原站登录”，完成登录后返回刷新。");
+                    throw new IOException(LOGIN_REQUIRED);
                 }
                 throw new IOException(message);
             }
@@ -105,7 +110,7 @@ final class NetworkClient {
             String accept
     ) throws IOException {
         Connection.Response response = request(url, referrer, desktop, accept, null);
-        return response.body();
+        return response.readBody();
     }
 
     private static Connection baseConnection(String url, String referrer, boolean desktop) {
@@ -130,6 +135,7 @@ final class NetworkClient {
             String accept,
             Map<String, String> formData
     ) throws IOException {
+        checkCancelled();
         CookieManager cookieManager = CookieManager.getInstance();
         try {
             return execute(url, referrer, desktop, accept, formData, new CookieStore() {
@@ -164,6 +170,7 @@ final class NetworkClient {
         String currentReferrer = referrer;
         boolean post = formData != null;
         for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+            checkCancelled();
             String currentUrl = current.toString();
             Connection connection = baseConnection(currentUrl, currentReferrer, desktop)
                     .header("Accept", accept);
@@ -178,11 +185,18 @@ final class NetworkClient {
                 connection.header("Cookie", cookie);
             }
 
+            checkCancelled();
             Connection.Response response;
             try {
                 response = fetcher.fetch(connection);
-            } catch (IOException error) {
-                throw annotateConnectionError(currentUrl, error);
+            } catch (SocketTimeoutException error) {
+                throw new IOException("连接超时，请稍后重试。", error);
+            } catch (UnknownHostException error) {
+                throw new IOException("无法解析站点地址，请检查网络连接。", error);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                response.bodyStream().close();
+                throw new InterruptedIOException("请求已取消。");
             }
             for (String header : response.headers("Set-Cookie")) {
                 cookies.set(currentUrl, header);
@@ -191,16 +205,18 @@ final class NetworkClient {
             int status = response.statusCode();
             boolean redirect = status == 301 || status == 302 || status == 303
                     || status == 307 || status == 308;
-            if (!redirect) {
-                if (status >= 400) {
-                    response.body();
-                    throw new IOException("站点返回 HTTP " + status + "。可尝试原站登录或换网络环境。");
-                }
+            if (!redirect && status < 400) {
                 return response;
             }
 
-            // Consume the intermediate body so its connection is released.
-            response.body();
+            // The status and Location are enough. Don't buffer or decode the discarded page.
+            response.bodyStream().close();
+            if (status == 401) { throw new IOException(LOGIN_REQUIRED); }
+            if (status == 403) {
+                throw new IOException("原站拒绝访问（HTTP 403）。请在首页“会话管理”检查登录状态，或到原站确认权限。");
+            }
+            if (status == 429) { throw new IOException("请求过于频繁（HTTP 429），请稍后再试。"); }
+            if (status >= 400) { throw new IOException("站点返回 HTTP " + status + "。"); }
             String location = response.header("Location");
             if (location == null || location.trim().isEmpty() || redirects == MAX_REDIRECTS) {
                 throw new IOException("站点重定向无效或次数过多。请使用原站打开。");
@@ -225,6 +241,14 @@ final class NetworkClient {
             current = next;
         }
         throw new IOException("站点重定向次数过多。");
+    }
+
+    private static void checkCancelled() throws InterruptedIOException {
+        // A connector may try another endpoint after catching IOException. Keep the flag set
+        // so a destroyed screen cannot start a redirect, fallback or another board request.
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("请求已取消。");
+        }
     }
 
     private static URI webUri(String url) throws IOException {
@@ -261,33 +285,6 @@ final class NetworkClient {
         Connection.Response fetch(Connection connection) throws IOException;
     }
 
-    private static IOException annotateConnectionError(String url, IOException error) {
-        String host = hostFromUrl(url).toLowerCase(Locale.ROOT);
-        String message = error.getMessage() == null ? "" : error.getMessage();
-        String normalized = message.toLowerCase(Locale.ROOT);
-        boolean likelyNetworkProblem = normalized.contains("failed to connect")
-                || normalized.contains("unable to resolve host")
-                || normalized.contains("no address associated")
-                || normalized.contains("timed out")
-                || normalized.contains("connection refused");
-        if ((host.endsWith("v2ex.com") || host.endsWith("linux.do")) && likelyNetworkProblem) {
-            String site = host.endsWith("v2ex.com") ? "V2EX" : "Linux.do";
-            return new IOException(site + " 连接失败：当前网络、DNS 或代理可能没有生效。"
-                    + "如果是在模拟器里测试，请给模拟器配置系统代理或确保 TUN 接管模拟器。"
-                    + "原始错误：" + concise(message), error);
-        }
-        return error;
-    }
-
-    private static String hostFromUrl(String url) {
-        try {
-            String host = URI.create(url).getHost();
-            return host == null ? "" : host;
-        } catch (IllegalArgumentException ignored) {
-            return "";
-        }
-    }
-
     static void throwIfAccessBlocked(Document document) throws IOException {
         String title = document.title() == null ? "" : document.title();
         // A visitor prompt or a discussion about logging in is not an access error.
@@ -295,6 +292,10 @@ final class NetworkClient {
                 + ".t_f, [id^=postmessage_], .plc[id^=pid] .message, "
                 + ".postcontent, [id^=postcontent], .post_content, .topic-body, article") != null) {
             return;
+        }
+        // S1 can return a verification screen with HTTP 200 and an empty title.
+        if (document.getElementById("captcha-element") != null) {
+            throw new SiteVerificationRequired();
         }
         Element notice = document.selectFirst("#messagetext, #messagetext_0, .alert_error, "
                 + ".alert_error_login, .permission-denied, #errorbox");
@@ -313,7 +314,7 @@ final class NetworkClient {
                 || text.contains("你可能需要")
                 && text.contains("登录")
                 || normalized.contains("login required")) {
-            throw new IOException("需要登录：请点“原站登录”，完成登录后返回刷新。");
+            throw new IOException(LOGIN_REQUIRED);
         }
         if (promptPage) {
             throw new IOException("站点提示：" + concise(text));

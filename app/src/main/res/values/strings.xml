@@ -1,6 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">BBSFusion</string>
+    <string name="feed_selected">已选择 %1$s，共 %2$d 个板块</string>
+    <string name="feed_no_boards">当前订阅组还没有板块</string>
+    <string name="feed_configure_hint">选择感兴趣的板块，添加到这个订阅组。</string>
+    <string name="feed_configure">选择板块</string>
+    <string name="feed_load">加载帖子</string>
+    <string name="feed_loading">正在加载…</string>
+    <string name="feed_retry">重新加载</string>
+    <string name="feed_verify">%1$s 需要验证。点此前往原站，完成后返回刷新。</string>
+    <string name="feed_cached">%1$s 显示上次加载的 %2$d 个帖子。</string>
+    <string name="feed_interrupted">%1$s 上次加载未完成，点刷新重试。</string>
+    <string name="feed_interrupted_cached">%1$s 上次加载未完成，已保留原列表。点刷新重试。</string>
+    <string name="feed_loading_group">正在加载 %1$s…</string>
+    <string name="feed_loading_more">正在加载更多 %1$s 帖子…</string>
+    <string name="feed_limit">%1$s 已加载 %2$d 个帖子，已达显示上限。</string>
+    <string name="feed_failed">%1$s 加载失败。%2$s</string>
+    <string name="feed_failed_cached">%1$s 加载失败，已保留原列表。%2$s</string>
+    <string name="feed_empty">%1$s 未读取到帖子，可在会话管理中检查登录状态。</string>
+    <string name="feed_partial">%1$s 部分加载失败，已保留可读内容。%2$s</string>
+    <string name="feed_end">%1$s 已加载 %2$d 个帖子，已到当前末尾。</string>
+    <string name="feed_more">%1$s 已加载更多，共 %2$d 个帖子。</string>
+    <string name="feed_loaded">%1$s 加载完成，共 %2$d 个帖子。</string>
+    <string name="group_summary">%1$s 已选 %2$d 个板块，共 %3$d 个可选。%4$s离开或切换时自动保存。</string>
+    <string name="group_default">启动时默认打开此组。</string>
+    <string name="group_moved">%1$s 已移动到第 %2$d 位，首页按此顺序显示。</string>
+    <string name="group_saved_default">%1$s 已设为默认组，已保存 %2$d 个板块。</string>
+    <string name="group_saved">%1$s 已保存 %2$d 个板块。</string>
+    <string name="catalog_loaded">目录已刷新，共 %1$d 个可见板块。</string>
+    <string name="catalog_partial">目录已部分刷新，共 %1$d 个可见板块。%2$s</string>
+    <string name="topic_loaded">第 %1$d 页，已加载 %2$d 段内容。</string>
+    <string name="topic_appended">已加载到第 %1$d 页，新增 %2$d 段内容。</string>
     <string name="s1_image_failure_hint">S1 %1$s，可在浏览器打开。</string>
     <string name="update_entry">版本更新</string>
     <string name="update_installed">当前版本 %1$s</string>

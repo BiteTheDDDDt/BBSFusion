@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -19,6 +20,21 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class SubscriptionStoreTest {
+    @Test
+    public void editingBoardSelectionKeepsExistingSourcesAndAddsNewCatalogEntries() {
+        BoardDefinition custom = new BoardDefinition("s1", "4", "我的游戏区", "custom:game", "custom:ref", "自定义来源");
+        BoardDefinition other = BoardCatalog.defaultS1GroupBoards().get(0);
+        BoardDefinition added = BoardCatalog.defaultS1GroupBoards().get(2);
+        List<BoardDefinition> existing = Arrays.asList(custom, other);
+        List<BoardDefinition> catalog = BoardCatalog.builtInBoards();
+
+        assertEquals(existing, SubscriptionStore.selectedBoards(existing, catalog,
+                new LinkedHashSet<>(Arrays.asList(other.key(), custom.key()))));
+        assertEquals(Arrays.asList(custom, added), SubscriptionStore.selectedBoards(existing, catalog,
+                new LinkedHashSet<>(Arrays.asList(custom.key(), added.key()))));
+        assertTrue(SubscriptionStore.selectedBoards(existing, catalog, Collections.emptySet()).isEmpty());
+    }
+
     @Test
     public void defaultGroupsUseOneEntryPerForum() {
         List<SubscriptionGroup> groups = SubscriptionStore.defaultGroups();

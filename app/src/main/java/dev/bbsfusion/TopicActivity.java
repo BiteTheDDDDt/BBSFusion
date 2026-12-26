@@ -51,6 +51,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,11 +74,15 @@ public final class TopicActivity extends Activity {
     private BindingToken bindingToken;
 
     private final List<Post> posts = new ArrayList<>();
-    private final LruCache<String, Bitmap> imageCache = new LruCache<String, Bitmap>(16 * 1024 * 1024) {
+    // No Activity reference. Reuse this bounded cache only across recreation of the same topic.
+    private static final class ImageCache extends LruCache<String, Bitmap> {
+        ImageCache() { super(16 * 1024 * 1024); }
+
         @Override protected int sizeOf(String key, Bitmap bitmap) {
             return bitmap.getAllocationByteCount();
         }
-    };
+    }
+    private ImageCache imageCache = new ImageCache();
     private ListView postsList;
     private BaseAdapter postAdapter;
     private TextView titleView;
@@ -85,6 +90,8 @@ public final class TopicActivity extends Activity {
     private Button loadMoreButton;
     private Button retryButton;
     private Button jumpButton;
+    private AlertDialog jumpDialog;
+    private AlertDialog previewDialog;
     private volatile boolean destroyed;
     private boolean pageFailed;
     private boolean userScrolling;
@@ -115,6 +122,8 @@ public final class TopicActivity extends Activity {
         Object retained = getLastNonConfigurationInstance();
         if (retained instanceof ReadingState) {
             ReadingState state = (ReadingState) retained;
+            imageCache = state.imageCache;
+            imageGeneration = state.imageGeneration;
             posts.addAll(state.posts);
             firstLoadedPage = state.firstPage;
             latestPage = state.latestPage;
@@ -131,6 +140,9 @@ public final class TopicActivity extends Activity {
             statusView.setText(pageFailed
                     ? "已恢复阅读位置，上次加载未完成，点击重试。"
                     : "已恢复阅读位置，共 " + posts.size() + " 段内容。");
+        } else if (savedInstanceState != null) {
+            // Process recreation has no retained posts. Wait for an explicit refresh.
+            statusView.setText("阅读内容已释放，点击刷新重新加载。");
         } else {
             loadTopic();
         }
@@ -140,12 +152,14 @@ public final class TopicActivity extends Activity {
     protected void onDestroy() {
         destroyed = true;
         requestGeneration++;
+        if (jumpDialog != null) { jumpDialog.dismiss(); }
+        if (previewDialog != null) { previewDialog.dismiss(); }
         mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         imageExecutor.shutdownNow();
         for (FutureTask<ImageResult> request : imageRequests.values()) { request.cancel(true); }
         for (HttpURLConnection connection : imageConnections) { connection.disconnect(); }
-        imageCache.evictAll();
+        if (!isChangingConfigurations()) { imageCache.evictAll(); }
         super.onDestroy();
     }
 
@@ -154,7 +168,8 @@ public final class TopicActivity extends Activity {
         View first = postsList.getChildAt(0);
         return new ReadingState(posts, firstLoadedPage, latestPage, hasSiteFloorNumbers,
                 titleView.getText().toString(),
-                postsList.getFirstVisiblePosition(), first == null ? 0 : first.getTop(), retryRequest);
+                postsList.getFirstVisiblePosition(), first == null ? 0 : first.getTop(), retryRequest,
+                imageCache, imageGeneration);
     }
 
     private static final class ReadingState {
@@ -166,10 +181,12 @@ public final class TopicActivity extends Activity {
         final int position;
         final int offset;
         final PageRequest retryRequest;
+        final ImageCache imageCache;
+        final int imageGeneration;
 
         ReadingState(List<Post> posts, int firstPage, TopicDetail latestPage,
                 boolean hasSiteFloorNumbers, String title,
-                int position, int offset, PageRequest retryRequest) {
+                int position, int offset, PageRequest retryRequest, ImageCache imageCache, int imageGeneration) {
             this.posts = new ArrayList<>(posts);
             this.firstPage = firstPage;
             this.latestPage = latestPage;
@@ -178,6 +195,8 @@ public final class TopicActivity extends Activity {
             this.position = position;
             this.offset = offset;
             this.retryRequest = retryRequest;
+            this.imageCache = imageCache;
+            this.imageGeneration = imageGeneration;
         }
     }
 
@@ -267,7 +286,8 @@ public final class TopicActivity extends Activity {
         });
         postsList.setOnScrollListener(new AbsListView.OnScrollListener() {
             @Override public void onScrollStateChanged(AbsListView view, int state) {
-                userScrolling = state != SCROLL_STATE_IDLE;
+                if (state == SCROLL_STATE_TOUCH_SCROLL) { userScrolling = true; }
+                if (state == SCROLL_STATE_IDLE) { userScrolling = false; }
             }
             @Override public void onScroll(AbsListView view, int first, int visible, int total) {
                 if (userScrolling && !restoringPosition && total > 0 && first + visible >= total - 2) {
@@ -296,8 +316,6 @@ public final class TopicActivity extends Activity {
 
     private void loadTopic() {
         if (isLoadingPage || destroyed) { return; }
-        imageGeneration++;
-        imageCache.evictAll();
         loadTopicPage(new PageRequest(1, false, 0, false));
     }
 
@@ -326,10 +344,20 @@ public final class TopicActivity extends Activity {
                 TopicDetail detail;
                 if (request.last) {
                     detail = TopicNavigation.findLastPage(current, fetcher);
-                } else if (request.floor > 0 && request.page == 0) {
+                } else if (request.floor > 0) {
                     detail = TopicNavigation.findFloor(current, request.floor, fetcher);
                 } else {
                     detail = fetcher.fetch(request.page);
+                    if (detail.posts.isEmpty() && (!request.append || current.lastPage >= request.page
+                            || detail.lastPage >= request.page || detail.hasMore)) {
+                        throw new IOException("未读取到帖子内容，请重试或打开原站。");
+                    }
+                    // A forum may clamp a request past the end back to the current page.
+                    // Never append a later page across a gap, even if it is the last one.
+                    if (request.append && detail.pageNumber != request.page
+                            && !(detail.pageNumber == current.pageNumber && detail.isConfirmedLastPage())) {
+                        throw new IOException("原站返回的页码不一致，请重试或刷新。");
+                    }
                 }
                 mainHandler.post(() -> {
                     if (destroyed || generation != requestGeneration) { return; }
@@ -340,6 +368,10 @@ public final class TopicActivity extends Activity {
                     if (request.append) {
                         appendTopic(detail);
                     } else {
+                        if (!request.last && request.floor == 0) {
+                            imageGeneration++;
+                            imageCache.evictAll();
+                        }
                         renderTopic(detail);
                         if (request.last) {
                             selectPost(posts.size() - 1, "已跳到最后一楼。");
@@ -355,11 +387,14 @@ public final class TopicActivity extends Activity {
                 mainHandler.post(() -> {
                     if (destroyed || generation != requestGeneration) { return; }
                     isLoadingPage = false;
-                    pageFailed = true;
+                    pageFailed = !(error instanceof TopicNavigation.DestinationUnavailable);
+                    if (!pageFailed) { retryRequest = null; }
                     retryButton.setEnabled(true);
-                    retryButton.setText("重试");
+                    retryButton.setText(pageFailed ? "重试" : "刷新");
                     updateLoadMoreButton();
-                    statusView.setText("加载失败：" + error.getMessage());
+                    String message = error instanceof IOException && error.getMessage() != null
+                            ? error.getMessage() : "请重试或打开原站。";
+                    statusView.setText(pageFailed ? "加载失败：" + message : message);
                 });
             }
         });
@@ -374,7 +409,7 @@ public final class TopicActivity extends Activity {
         latestPage = detail;
         postAdapter.notifyDataSetChanged();
         updateLoadMoreButton();
-        statusView.setText("第 " + detail.pageNumber + " 页，已加载 " + detail.posts.size() + " 段内容。");
+        statusView.setText(getString(R.string.topic_loaded, detail.pageNumber, detail.posts.size()));
         postsList.setSelection(0);
     }
 
@@ -391,7 +426,7 @@ public final class TopicActivity extends Activity {
         hasSiteFloorNumbers |= detail.posts.stream().anyMatch(post -> post.floorNumber > 0);
         postAdapter.notifyDataSetChanged();
         updateLoadMoreButton();
-        statusView.setText("已加载到第 " + detail.pageNumber + " 页，新增 " + detail.posts.size() + " 段内容。");
+        statusView.setText(getString(R.string.topic_appended, detail.pageNumber, detail.posts.size()));
     }
 
     private void updateLoadMoreButton() {
@@ -420,6 +455,7 @@ public final class TopicActivity extends Activity {
     }
 
     private void showJumpDialog() {
+        if (jumpDialog != null && jumpDialog.isShowing()) { return; }
         LinearLayout fields = new LinearLayout(this);
         fields.setPadding(dp(24), dp(8), dp(24), 0);
         EditText input = new EditText(this);
@@ -456,6 +492,8 @@ public final class TopicActivity extends Activity {
             });
         });
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        jumpDialog = dialog;
+        dialog.setOnDismissListener(d -> { if (jumpDialog == dialog) { jumpDialog = null; } });
         dialog.show();
     }
 
@@ -476,8 +514,6 @@ public final class TopicActivity extends Activity {
         int position = positionForFloor(floor);
         if (position >= 0) {
             selectPost(position, "已跳到第 " + floor + " 楼。");
-        } else if (floor == 1) {
-            loadTopicPage(new PageRequest(1, false, 1, false));
         } else {
             loadTopicPage(new PageRequest(0, false, floor, false));
         }
@@ -487,7 +523,7 @@ public final class TopicActivity extends Activity {
         if (latestPage.hasMore) {
             loadTopicPage(new PageRequest(0, false, 0, true));
         } else {
-            selectPost(posts.size() - 1, latestPage.lastPage > 0
+            selectPost(posts.size() - 1, latestPage.isConfirmedLastPage()
                     ? "已跳到最后一楼。" : "已跳到当前已加载的最后一楼。");
         }
     }
@@ -724,6 +760,7 @@ public final class TopicActivity extends Activity {
     }
 
     private void showImagePreview(String imageUrl) {
+        if (previewDialog != null && previewDialog.isShowing()) { return; }
         ImageView imageView = makeRemoteImageView();
         imageView.setBackgroundColor(Color.BLACK);
         imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -748,7 +785,11 @@ public final class TopicActivity extends Activity {
                 .setPositiveButton("关闭", null)
                 .create();
         dialog.setOnShowListener(d -> imageUi.load());
-        dialog.setOnDismissListener(d -> previewToken.active = false);
+        previewDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            previewToken.active = false;
+            if (previewDialog == dialog) { previewDialog = null; }
+        });
         dialog.show();
     }
 
@@ -976,10 +1017,25 @@ public final class TopicActivity extends Activity {
     }
 
     private ImageResult fetchRemoteImage(String imageUrl, int targetWidth, int targetHeight) {
-        String cacheKey = imageGeneration + "|" + imageUrl + "|" + targetWidth + "x" + targetHeight;
-        Bitmap cached = imageCache.get(cacheKey);
+        int generation = imageGeneration;
+        String originalKey = generation + "|original|" + imageUrl;
+        String cacheKey = generation + "|" + targetWidth + "x" + targetHeight + "|" + imageUrl;
+        Bitmap cached = imageCache.get(originalKey);
+        if (cached == null) { cached = imageCache.get(cacheKey); }
         if (cached != null) { return ImageResult.loaded(cached); }
-        FutureTask<ImageResult> request = new FutureTask<>(() -> downloadRemoteImage(imageUrl, targetWidth, targetHeight, cacheKey));
+        FutureTask<ImageResult> request = new FutureTask<>(() -> {
+            // Another worker may have finished between the cache lookup and putIfAbsent.
+            Bitmap ready = imageCache.get(originalKey);
+            if (ready == null) { ready = imageCache.get(cacheKey); }
+            if (ready != null) { return ImageResult.loaded(ready); }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            ImageResult result = downloadRemoteImage(imageUrl, targetWidth, targetHeight, options);
+            if (!destroyed && generation == imageGeneration && result.bitmap != null) {
+                // A full-resolution bitmap also serves previews. Never substitute a sampled thumbnail.
+                imageCache.put(options.inSampleSize == 1 ? originalKey : cacheKey, result.bitmap);
+            }
+            return result;
+        });
         FutureTask<ImageResult> existing = imageRequests.putIfAbsent(cacheKey, request);
         boolean owner = existing == null;
         if (!owner) { request = existing; }
@@ -996,7 +1052,8 @@ public final class TopicActivity extends Activity {
         }
     }
 
-    private ImageResult downloadRemoteImage(String imageUrl, int targetWidth, int targetHeight, String cacheKey) {
+    private ImageResult downloadRemoteImage(String imageUrl, int targetWidth, int targetHeight,
+            BitmapFactory.Options options) {
         HttpURLConnection connection = null;
         try {
             URI target;
@@ -1041,6 +1098,9 @@ public final class TopicActivity extends Activity {
                 if (response < 200 || response >= 300) {
                     return ImageResult.failed(ImageLoadFailure.httpStatus(response));
                 }
+                if (connection.getContentLengthLong() > MAX_IMAGE_BYTES) {
+                    return ImageResult.failed("图片超过 12 MB，请在浏览器查看");
+                }
                 try (InputStream input = connection.getInputStream()) {
                     byte[] data = readImageBytes(input);
                     if (data == null) {
@@ -1050,9 +1110,8 @@ public final class TopicActivity extends Activity {
                     if (data.length == 0) {
                         return ImageResult.failed("图片内容为空");
                     }
-                    Bitmap bitmap = decodeSampledBitmap(data, targetWidth, targetHeight);
+                    Bitmap bitmap = decodeSampledBitmap(data, targetWidth, targetHeight, options);
                     if (bitmap == null) { return ImageResult.failed("无法解码图片，请在浏览器查看"); }
-                    if (!destroyed) { imageCache.put(cacheKey, bitmap); }
                     return ImageResult.loaded(bitmap);
                 }
             }
@@ -1083,25 +1142,13 @@ public final class TopicActivity extends Activity {
         return output.toByteArray();
     }
 
-    private Bitmap decodeSampledBitmap(byte[] data, int targetWidth, int targetHeight) {
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            try {
-                return BitmapFactory.decodeByteArray(data, 0, data.length);
-            } catch (OutOfMemoryError ignored) {
-                return null;
-            }
-        }
-
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = sampleSize(
-                bounds.outWidth,
-                bounds.outHeight,
-                targetWidth,
-                targetHeight
-        );
+    private Bitmap decodeSampledBitmap(byte[] data, int targetWidth, int targetHeight,
+            BitmapFactory.Options options) {
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (options.outWidth <= 0 || options.outHeight <= 0) { return null; }
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = sampleSize(options.outWidth, options.outHeight, targetWidth, targetHeight);
         try {
             return BitmapFactory.decodeByteArray(data, 0, data.length, options);
         } catch (OutOfMemoryError ignored) {
@@ -1175,7 +1222,7 @@ public final class TopicActivity extends Activity {
         if (isBlankAvatarUrl(value)) {
             return false;
         }
-        String normalized = value.trim().toLowerCase();
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
         return normalized.equals("https://avatar.stage1st.com/noavatar.svg")
                 || normalized.equals("http://avatar.stage1st.com/noavatar.svg")
                 || normalized.endsWith("/noavatar.svg");
@@ -1185,7 +1232,7 @@ public final class TopicActivity extends Activity {
         if (isBlankAvatarUrl(value)) {
             return false;
         }
-        return value.trim().toLowerCase().startsWith("data:image/svg+xml");
+        return value.trim().toLowerCase(Locale.ROOT).startsWith("data:image/svg+xml");
     }
 
     private boolean isBlankAvatarUrl(String value) {

@@ -369,10 +369,9 @@ public final class SubscriptionActivity extends Activity {
         }
         renderBoardChecks();
         String currentLabel = group.id.equals(SubscriptionStore.defaultGroupId(this))
-                ? "启动默认"
-                : "非启动默认";
-        status.setText(group.name + " 包含 " + group.boards.size()
-                + " 个板块；可选 " + visibleBoards.size() + " 个。" + currentLabel + "，离开或切换时自动保存。");
+                ? getString(R.string.group_default) : "";
+        status.setText(getString(R.string.group_summary, group.name, group.boards.size(),
+                visibleBoards.size(), currentLabel));
     }
 
     private void renderBoardChecks() {
@@ -437,8 +436,7 @@ public final class SubscriptionActivity extends Activity {
         SubscriptionStore.saveGroups(this, groups);
         renderGroupSpinner();
         renderGroupEditor();
-        status.setText(selectedGroup().name + " 已移动到第 " + (selectedGroupIndex + 1)
-                + " 位，主页顶部会按这个顺序显示。");
+        status.setText(getString(R.string.group_moved, selectedGroup().name, selectedGroupIndex + 1));
     }
 
     private void saveCurrentGroup(boolean makeCurrent, boolean refreshSpinner) {
@@ -447,36 +445,25 @@ public final class SubscriptionActivity extends Activity {
         }
 
         SubscriptionGroup oldGroup = selectedGroup();
-        List<BoardDefinition> selectedBoards = selectedBoards();
+        List<BoardDefinition> selectedBoards =
+                SubscriptionStore.selectedBoards(oldGroup.boards, visibleBoards, draftBoardKeys);
         String name = groupName.getText().toString().trim();
         if (name.isEmpty()) {
             name = oldGroup.name;
         }
 
-        SubscriptionGroup updated = new SubscriptionGroup(oldGroup.id, name, selectedBoards);
-        groups.set(selectedGroupIndex, updated);
-        SubscriptionStore.saveGroups(this, groups);
+        if (!name.equals(oldGroup.name) || !selectedBoards.equals(oldGroup.boards)) {
+            groups.set(selectedGroupIndex, new SubscriptionGroup(oldGroup.id, name, selectedBoards));
+            SubscriptionStore.saveGroups(this, groups);
+        }
         if (makeCurrent) {
-            SubscriptionStore.setDefaultGroupId(this, updated.id);
+            SubscriptionStore.setDefaultGroupId(this, oldGroup.id);
         }
         if (refreshSpinner) {
             renderGroupSpinner();
         }
-        if (makeCurrent) {
-            status.setText(updated.name + " 已设为默认打开并保存：" + selectedBoards.size() + " 个板块。");
-        } else {
-            status.setText(updated.name + " 已保存：" + selectedBoards.size() + " 个板块。");
-        }
-    }
-
-    private List<BoardDefinition> selectedBoards() {
-        List<BoardDefinition> selected = new ArrayList<>();
-        for (BoardDefinition board : visibleBoards) {
-            if (draftBoardKeys.contains(board.key())) {
-                selected.add(board);
-            }
-        }
-        return selected;
+        status.setText(getString(makeCurrent ? R.string.group_saved_default : R.string.group_saved,
+                name, selectedBoards.size()));
     }
 
     private void refreshCatalog() {
@@ -507,9 +494,9 @@ public final class SubscriptionActivity extends Activity {
                 SubscriptionStore.saveBoardCatalog(this, visibleBoards);
                 renderBoardChecks();
                 if (failures.isEmpty()) {
-                    status.setText("目录已刷新：" + visibleBoards.size() + " 个可见板块。");
+                    status.setText(getString(R.string.catalog_loaded, visibleBoards.size()));
                 } else {
-                    status.setText("目录已部分刷新：" + visibleBoards.size() + " 个可见板块；" + failures.get(0));
+                    status.setText(getString(R.string.catalog_partial, visibleBoards.size(), failures.get(0)));
                 }
             });
         });

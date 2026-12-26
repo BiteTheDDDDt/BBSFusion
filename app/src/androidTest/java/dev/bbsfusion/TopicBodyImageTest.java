@@ -1,5 +1,6 @@
 package dev.bbsfusion;
 
+import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -131,6 +132,43 @@ public final class TopicBodyImageTest extends InstrumentationTestCase {
         }
     }
 
+    public void testPreviewReusesOriginalBitmapWhenNoDownsamplingWasNeeded() throws Exception {
+        if (Build.VERSION.SDK_INT < 29) { return; }
+        try (FixtureServer server = new FixtureServer(false)) {
+            openTopic(server);
+            String imageUrl = server.url(FIRST_IMAGE);
+            assertImageDrawn(imageUrl);
+            openPreviewAndAwaitBitmap(imageUrl, true);
+            assertEquals("An already decoded original needs no second download", 1,
+                    server.imageRequests(FIRST_IMAGE));
+        }
+    }
+
+    public void testRecreationKeepsVisibleImageAndReadingPosition() throws Exception {
+        try (FixtureServer server = new FixtureServer(false)) {
+            openTopic(server);
+            selectPost(12);
+            String image = server.url("/body-12.png");
+            assertImageDrawn(image);
+            Instrumentation.ActivityMonitor monitor = getInstrumentation()
+                    .addMonitor(TopicActivity.class.getName(), null, false);
+            try {
+                onMain(() -> { activity.recreate(); return null; });
+                TopicActivity recreated = (TopicActivity) monitor.waitForActivityWithTimeout(10000);
+                assertNotNull("Expected a recreated topic screen", recreated);
+                assertNotSame(activity, recreated);
+                activity = recreated;
+                list = onMain(() -> (ListView) findView(activity.getWindow().getDecorView(),
+                        view -> view instanceof ListView));
+                assertImageDrawn(image);
+                assertEquals(1, server.imageRequests("/body-12.png"));
+                assertEquals(1, server.topicRequests.get());
+            } finally {
+                getInstrumentation().removeMonitor(monitor);
+            }
+        }
+    }
+
     /** Opt-in live verification; no remote request is made unless both arguments are present. */
     public void testLiveTopicImages() throws Exception {
         Bundle arguments = ((InstrumentationTestRunner) getInstrumentation()).getArguments();
@@ -169,20 +207,23 @@ public final class TopicBodyImageTest extends InstrumentationTestCase {
             captureScreenshot("live-body-image-" + (i + 1) + ".png");
         }
         if (Build.VERSION.SDK_INT >= 29) {
-            String lastImage = imageUrls[imageUrls.length - 1].trim();
-            onMain(() -> { findImage(lastImage).performClick(); return null; });
-            await("The full-size image preview did not display a bitmap", 30000,
-                    () -> onMain(() -> {
-                        for (View window : WindowInspector.getGlobalWindowViews()) {
-                            if (findText(window, "关闭") == null) { continue; }
-                            ImageView image = (ImageView) findView(window,
-                                    view -> view instanceof ImageView && lastImage.equals(view.getTag()));
-                            if (isVisible(image) && hasBitmap(image, false)) { return true; }
-                        }
-                        return false;
-                    }));
+            openPreviewAndAwaitBitmap(imageUrls[imageUrls.length - 1].trim(), false);
             captureScreenshot("live-image-preview.png");
         }
+    }
+
+    private void openPreviewAndAwaitBitmap(String url, boolean fixture) throws Exception {
+        onMain(() -> { findImage(url).performClick(); return null; });
+        await("The full-size image preview did not display a bitmap", 30000,
+                () -> onMain(() -> {
+                    for (View window : WindowInspector.getGlobalWindowViews()) {
+                        if (findText(window, "关闭") == null) { continue; }
+                        ImageView image = (ImageView) findView(window,
+                                view -> view instanceof ImageView && url.equals(view.getTag()));
+                        if (isVisible(image) && hasBitmap(image, fixture)) { return true; }
+                    }
+                    return false;
+                }));
     }
 
     private void openTopic(FixtureServer server) throws Exception {
@@ -310,6 +351,7 @@ public final class TopicBodyImageTest extends InstrumentationTestCase {
         private final ServerSocket server;
         private final ExecutorService workers = Executors.newCachedThreadPool();
         private final Map<String, AtomicInteger> imageRequests = new ConcurrentHashMap<>();
+        private final AtomicInteger topicRequests = new AtomicInteger();
         private final byte[] png;
         private final byte[] html;
         private final boolean failFirstImage;
@@ -371,6 +413,8 @@ public final class TopicBodyImageTest extends InstrumentationTestCase {
                     int count = imageRequests.computeIfAbsent(path, key -> new AtomicInteger()).incrementAndGet();
                     forbidden = failFirstImage && FIRST_IMAGE.equals(path) && count == 1;
                     Thread.sleep(150); // Complete asynchronously after the initial row layout.
+                } else {
+                    topicRequests.incrementAndGet();
                 }
                 byte[] body = forbidden ? new byte[0] : image ? png : html;
                 String type = image ? "image/png" : "text/html; charset=utf-8";

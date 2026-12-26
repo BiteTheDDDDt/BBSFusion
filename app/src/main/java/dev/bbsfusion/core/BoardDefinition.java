@@ -3,6 +3,8 @@ package dev.bbsfusion.core;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.Locale;
+
 public final class BoardDefinition {
     public final String siteId;
     public final String boardId;
@@ -48,7 +50,7 @@ public final class BoardDefinition {
         String title = json.getString("title");
         String url = json.getString("url");
         String referrer = json.optString("referrer", url);
-        String sourceLabel = json.optString("sourceLabel", siteId.toUpperCase() + " " + title);
+        String sourceLabel = json.optString("sourceLabel", siteId.toUpperCase(Locale.ROOT) + " " + title);
         return new BoardDefinition(siteId, boardId, title, url, referrer, sourceLabel);
     }
 }

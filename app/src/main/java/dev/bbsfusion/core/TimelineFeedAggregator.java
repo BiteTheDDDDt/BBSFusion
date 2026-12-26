@@ -3,8 +3,10 @@ package dev.bbsfusion.core;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class TimelineFeedAggregator {
     private static final int DEFAULT_TARGET_TOPIC_COUNT = 100;
@@ -63,10 +65,11 @@ public final class TimelineFeedAggregator {
                 int maxVisibleTopicCount
         ) {
             List<String> failures = new ArrayList<>();
+            Set<String> verificationSites = new LinkedHashSet<>();
             for (SourceState source : sources) {
                 source.beginLoad(maxPagesPerSource);
                 if (source.pagesFetched == 0 || source.retryPending) {
-                    source.loadNext(fetcher, failures);
+                    source.loadNext(fetcher, failures, verificationSites);
                 }
             }
 
@@ -83,7 +86,7 @@ public final class TimelineFeedAggregator {
                 if (source == null) {
                     break;
                 }
-                source.loadNext(fetcher, failures);
+                source.loadNext(fetcher, failures, verificationSites);
             }
 
             long watermark = watermarkMillis(sources);
@@ -97,7 +100,8 @@ public final class TimelineFeedAggregator {
                 // A request budget or a transient failure is not evidence that the site has ended.
                 hasMore |= !source.exhausted;
             }
-            return new Result(ordered, failures, watermark == Long.MIN_VALUE ? 0L : watermark, hasMore);
+            return new Result(ordered, failures, watermark == Long.MIN_VALUE ? 0L : watermark, hasMore,
+                    verificationSites.isEmpty() ? null : verificationSites.iterator().next());
         }
     }
 
@@ -122,7 +126,9 @@ public final class TimelineFeedAggregator {
     private static long watermarkMillis(List<SourceState> sources) {
         long watermark = Long.MIN_VALUE;
         for (SourceState source : sources) {
-            if (source.exhausted || !source.hasTimedTopics()) {
+            // A failed source can no longer advance this batch's boundary. Keep its fetched
+            // topics, let the others fill the feed and retry the failed page on explicit retry.
+            if (source.exhausted || source.failedThisLoad || !source.hasTimedTopics()) {
                 continue;
             }
             watermark = Math.max(watermark, source.tailTimeMillis());
@@ -141,37 +147,21 @@ public final class TimelineFeedAggregator {
     }
 
     private static List<TopicSummary> visibleTopics(List<SourceState> sources, long watermark) {
-        if (watermark == Long.MIN_VALUE) {
-            return allTopics(sources);
-        }
         Map<String, TopicSummary> byKey = new LinkedHashMap<>();
         for (SourceState source : sources) {
-            for (TopicSummary topic : source.topicsByKey.values()) {
+            for (Map.Entry<String, TopicSummary> entry : source.topicsByKey.entrySet()) {
+                TopicSummary topic = entry.getValue();
                 if (topic.sortTimeMillis > 0L && topic.sortTimeMillis < watermark) {
                     continue;
                 }
-                putNewest(byKey, topic);
+                FeedCachePolicy.putNewest(byKey, entry.getKey(), topic);
             }
         }
         return new ArrayList<>(byKey.values());
     }
 
     private static List<TopicSummary> allTopics(List<SourceState> sources) {
-        Map<String, TopicSummary> byKey = new LinkedHashMap<>();
-        for (SourceState source : sources) {
-            for (TopicSummary topic : source.topicsByKey.values()) {
-                putNewest(byKey, topic);
-            }
-        }
-        return new ArrayList<>(byKey.values());
-    }
-
-    private static void putNewest(Map<String, TopicSummary> byKey, TopicSummary topic) {
-        String key = topic.siteId + ":" + topic.url;
-        TopicSummary existing = byKey.get(key);
-        if (existing == null || topic.sortTimeMillis >= existing.sortTimeMillis) {
-            byKey.put(key, topic);
-        }
+        return visibleTopics(sources, Long.MIN_VALUE);
     }
 
     private static String concise(String message) {
@@ -195,12 +185,15 @@ public final class TimelineFeedAggregator {
         public final List<String> failures;
         public final long watermarkMillis;
         public final boolean hasMore;
+        public final String verificationSiteId;
 
-        Result(List<TopicSummary> topics, List<String> failures, long watermarkMillis, boolean hasMore) {
+        Result(List<TopicSummary> topics, List<String> failures, long watermarkMillis, boolean hasMore,
+               String verificationSiteId) {
             this.topics = Collections.unmodifiableList(new ArrayList<>(topics));
             this.failures = Collections.unmodifiableList(new ArrayList<>(failures));
             this.watermarkMillis = watermarkMillis;
             this.hasMore = hasMore;
+            this.verificationSiteId = verificationSiteId;
         }
     }
 
@@ -238,8 +231,14 @@ public final class TimelineFeedAggregator {
             return oldestObservedTimeMillis == Long.MAX_VALUE ? Long.MIN_VALUE : oldestObservedTimeMillis;
         }
 
-        void loadNext(PageFetcher fetcher, List<String> failures) {
+        void loadNext(PageFetcher fetcher, List<String> failures, Set<String> verificationSites) {
             if (!canLoadMore()) {
+                return;
+            }
+            // Don't keep requesting other boards on a site awaiting user verification.
+            if (verificationSites.contains(board.siteId)) {
+                failedThisLoad = true;
+                retryPending = true;
                 return;
             }
 
@@ -249,6 +248,9 @@ public final class TimelineFeedAggregator {
             try {
                 pageTopics = fetcher.fetch(board, page);
             } catch (Exception error) {
+                if (error instanceof SiteVerificationRequired) {
+                    verificationSites.add(board.siteId);
+                }
                 failures.add(board.sourceLabel + " 第 " + page + " 页：" + concise(error.getMessage()));
                 failedThisLoad = true;
                 retryPending = true;
@@ -262,21 +264,15 @@ public final class TimelineFeedAggregator {
                 return;
             }
 
-            int added = 0;
+            int previousSize = topicsByKey.size();
             for (TopicSummary topic : pageTopics) {
                 if (topic.sortTimeMillis > 0L) {
                     oldestObservedTimeMillis = Math.min(oldestObservedTimeMillis, topic.sortTimeMillis);
                 }
-                String key = topic.siteId + ":" + topic.url;
-                if (!topicsByKey.containsKey(key)) {
-                    topicsByKey.put(key, topic);
-                    added++;
-                } else {
-                    putNewest(topicsByKey, topic);
-                }
+                FeedCachePolicy.putNewest(topicsByKey, FeedCachePolicy.topicKey(topic), topic);
             }
 
-            if (added == 0) {
+            if (topicsByKey.size() == previousSize) {
                 exhausted = true;
             }
         }

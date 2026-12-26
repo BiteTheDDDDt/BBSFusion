@@ -96,6 +96,7 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
                     () -> visibleText(text -> text.contains("未找到第 42 楼")));
             awaitText("45楼", 5000);
             assertFalse("Missing floor must not replace the reading page", visibleText("1楼"::equals));
+            assertTrue("A missing floor must not disable normal reading", visibleText("刷新"::equals));
 
             openJump();
             tap("主楼");
@@ -110,6 +111,64 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
             awaitText("95楼", 5000);
             assertEquals("Last-floor jump must skip page two", Arrays.asList(1, 2, 1, 3),
                     server.requests());
+        }
+    }
+
+    public void testMissingOpenerAndEmptyRefreshPreserveReadingPosition() throws Exception {
+        try (TopicServer server = new TopicServer()) {
+            openTopic(server.topicUrl());
+            awaitText("选项甲", 10000);
+            openJump();
+            enterFloor("45");
+            tap("跳转");
+            awaitText("45楼", 10000);
+
+            server.omitOpener = true;
+            openJump();
+            tap("主楼");
+            await("Do not replace page 2 when the opener disappeared", 5000,
+                    () -> visibleText(text -> text.contains("未找到第 1 楼")));
+            awaitText("45楼", 5000);
+
+            server.emptyResponse = true;
+            pressToolbar("刷新");
+            await("An empty response must be retryable", 5000, () -> visibleText("重试"::equals));
+            awaitText("45楼", 5000);
+            server.emptyResponse = false;
+            server.omitOpener = false;
+            pressToolbar("重试");
+            awaitText("选项甲", 10000);
+            assertEquals(Arrays.asList(1, 2, 1, 1, 1), server.requests());
+        }
+    }
+
+    public void testEmptyExpectedPageDoesNotDisablePagination() throws Exception {
+        try (TopicServer server = new TopicServer()) {
+            openTopic(server.topicUrl());
+            awaitText("选项甲", 10000);
+            server.emptyResponse = true;
+            pressToolbar("加载更多");
+            awaitText("重试加载", 5000);
+            awaitText("选项甲", 5000);
+            server.emptyResponse = false;
+            pressToolbar("重试加载");
+            await("Retry should append page 2 once", 5000, () -> onMain(() -> posts.getCount() == 79));
+            assertEquals(Arrays.asList(1, 2, 2), server.requests());
+        }
+    }
+
+    public void testUnexpectedLastPageDoesNotSkipReplies() throws Exception {
+        try (TopicServer server = new TopicServer()) {
+            openTopic(server.topicUrl());
+            awaitText("选项甲", 10000);
+            server.skipSecondPage = true;
+            pressToolbar("加载更多");
+            awaitText("重试加载", 5000);
+            assertEquals(40, (int) onMain(() -> posts.getCount()));
+            server.skipSecondPage = false;
+            pressToolbar("重试加载");
+            await("Retry should recover the missing page", 5000, () -> onMain(() -> posts.getCount() == 79));
+            assertEquals(Arrays.asList(1, 2, 2), server.requests());
         }
     }
 
@@ -156,15 +215,19 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
     }
 
     private void openJump() throws Exception {
-        onMain(() -> {
-            View jump = findView(activity.getWindow().getDecorView(), view ->
-                    view instanceof TextView && "跳转".contentEquals(((TextView) view).getText()));
-            assertNotNull("The topic toolbar should have a jump button", jump);
-            assertTrue(jump.isEnabled() && jump.performClick());
-            return null;
-        });
+        pressToolbar("跳转");
         await("Jump dialog should open", 5000,
                 () -> dialogNode(node -> "跳转楼层".equals(String.valueOf(node.getText()))) != null);
+    }
+
+    private void pressToolbar(String label) {
+        onMain(() -> {
+            View button = findView(activity.getWindow().getDecorView(), view ->
+                    view instanceof TextView && view.isShown() && label.contentEquals(((TextView) view).getText()));
+            assertNotNull("Missing button " + label, button);
+            assertTrue(button.isEnabled() && button.performClick());
+            return null;
+        });
     }
 
     private void enterFloor(String floor) {
@@ -271,6 +334,9 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
         private final ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
         private final ExecutorService worker = Executors.newSingleThreadExecutor();
         private final List<Integer> requestedPages = new CopyOnWriteArrayList<>();
+        volatile boolean omitOpener;
+        volatile boolean emptyResponse;
+        volatile boolean skipSecondPage;
 
         TopicServer() throws IOException {
             worker.execute(() -> {
@@ -311,10 +377,12 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
             output.write(body);
         }
 
-        private static String pageHtml(int page) {
+        private String pageHtml(int page) {
+            if (emptyResponse) { return "<html><body></body></html>"; }
+            if (skipSecondPage && page == 2) { page = 3; }
             StringBuilder html = new StringBuilder("<html><head><title>投票测试</title></head><body>");
             for (int floor = 40 * (page - 1) + 1; floor <= Math.min(40 * page, 95); floor++) {
-                if (floor == 42) { continue; }
+                if (floor == 42 || (omitOpener && floor == 1)) { continue; }
                 html.append("<div class='plc cl' id='pid").append(floor)
                         .append("'><div class='display pi'><ul class='authi'><li class='mtit'>")
                         .append("<span class='y'>").append(floor == 1 ? "楼主" : floor + "<sup>#</sup>")

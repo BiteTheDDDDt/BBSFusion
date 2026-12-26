@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -13,13 +14,17 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.widget.AbsListView;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import dev.bbsfusion.core.ConnectorRegistry;
 import dev.bbsfusion.core.FeedCachePolicy;
+import dev.bbsfusion.core.ForumConnector;
 import dev.bbsfusion.core.SubscriptionGroup;
 import dev.bbsfusion.core.SubscriptionStore;
 import dev.bbsfusion.core.TimelineFeedAggregator;
@@ -51,6 +56,7 @@ public final class MainActivity extends Activity {
     private final Map<String, List<TopicSummary>> topicCache = new HashMap<>();
     private final Map<String, Integer> topicTargets = new HashMap<>();
     private final Map<String, Boolean> targetHasMore = new HashMap<>();
+    private final Map<String, String> verificationSites = new HashMap<>();
     private final Map<String, TimelineFeedAggregator.Session> feedSessions = new HashMap<>();
     private final Map<String, int[]> scrollPositions = new HashMap<>();
     private final Set<String> failedTargets = new HashSet<>();
@@ -60,6 +66,7 @@ public final class MainActivity extends Activity {
     private SubscriptionGroup selectedGroup;
     private TopicAdapter adapter;
     private TextView status;
+    private Button verificationButton;
     private final List<Button> shortcutButtons = new ArrayList<>();
     private HorizontalScrollView shortcutScroll;
     private LinearLayout shortcutContainer;
@@ -69,6 +76,10 @@ public final class MainActivity extends Activity {
     private Button moreButton;
     private AlertDialog updateDialog;
     private ListView topicListView;
+    private ScrollView startPanel;
+    private TextView startTitle;
+    private TextView startBoards;
+    private Button startAction;
     private float listTouchDownX;
     private float listTouchDownY;
     private boolean userScrolling;
@@ -85,6 +96,7 @@ public final class MainActivity extends Activity {
             topicCache.putAll(state.cache);
             topicTargets.putAll(state.targets);
             targetHasMore.putAll(state.hasMore);
+            verificationSites.putAll(state.verificationSites);
             feedSessions.putAll(state.sessions);
             scrollPositions.putAll(state.positions);
             loadedTargets.addAll(state.loaded);
@@ -95,7 +107,8 @@ public final class MainActivity extends Activity {
             selectedGroup = SubscriptionStore.defaultGroup(this);
         }
         setContentView(createContentView());
-        selectGroup(selectedGroup, true);
+        // Starting the activity restores a selection. Only a group gesture or Refresh loads it.
+        selectGroup(selectedGroup, false);
     }
 
     @Override
@@ -104,7 +117,7 @@ public final class MainActivity extends Activity {
         reloadShortcutGroups();
         if (adapter != null) {
             updateShortcutButtonLabels();
-            selectGroup(selectedGroup, true);
+            selectGroup(selectedGroup, false);
         }
     }
 
@@ -129,6 +142,7 @@ public final class MainActivity extends Activity {
         final Map<String, List<TopicSummary>> cache;
         final Map<String, Integer> targets;
         final Map<String, Boolean> hasMore;
+        final Map<String, String> verificationSites;
         final Map<String, TimelineFeedAggregator.Session> sessions;
         final Map<String, int[]> positions;
         final Set<String> loaded;
@@ -139,6 +153,7 @@ public final class MainActivity extends Activity {
             cache = new HashMap<>(activity.topicCache);
             targets = new HashMap<>(activity.topicTargets);
             hasMore = new HashMap<>(activity.targetHasMore);
+            verificationSites = new HashMap<>(activity.verificationSites);
             sessions = new HashMap<>(activity.feedSessions);
             positions = new HashMap<>(activity.scrollPositions);
             loaded = new HashSet<>(activity.loadedTargets);
@@ -152,12 +167,12 @@ public final class MainActivity extends Activity {
     private View createContentView() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.rgb(247, 247, 244));
+        root.setBackgroundColor(getColor(R.color.surface));
         WindowInsetsHelper.apply(root);
 
         TextView title = new TextView(this);
-        title.setText("BBSFusion");
-        title.setTextColor(Color.rgb(32, 33, 36));
+        title.setText(R.string.app_name);
+        title.setTextColor(getColor(R.color.text_primary));
         title.setTextSize(22);
         title.setGravity(Gravity.CENTER_VERTICAL);
         title.setPadding(dp(16), dp(18), dp(16), dp(4));
@@ -167,10 +182,22 @@ public final class MainActivity extends Activity {
         ));
 
         status = new TextView(this);
-        status.setTextColor(Color.rgb(95, 99, 104));
+        status.setTextColor(getColor(R.color.text_secondary));
         status.setTextSize(13);
         status.setPadding(dp(16), 0, dp(16), dp(12));
         root.addView(status);
+        verificationButton = makeButton("");
+        verificationButton.setVisibility(View.GONE);
+        verificationButton.setSingleLine(false);
+        verificationButton.setMaxLines(2);
+        verificationButton.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        verificationButton.setPadding(dp(16), 0, dp(16), 0);
+        verificationButton.setTextColor(getColor(R.color.accent));
+        verificationButton.setBackgroundColor(getColor(R.color.accent_soft));
+        LinearLayout.LayoutParams banner = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        banner.setMargins(dp(12), dp(4), dp(12), dp(8));
+        root.addView(verificationButton, banner);
 
         shortcutScroll = new HorizontalScrollView(this);
         shortcutScroll.setHorizontalScrollBarEnabled(false);
@@ -202,7 +229,11 @@ public final class MainActivity extends Activity {
         refreshButton.setOnClickListener(v -> refreshTopics());
         Button updateButton = makeButton(getString(R.string.update_entry));
         paintButton(updateButton, false);
-        updateButton.setOnClickListener(v -> updateDialog = AppUpdateDialog.show(this));
+        updateButton.setOnClickListener(v -> {
+            if (updateDialog == null || !updateDialog.isShowing()) {
+                updateDialog = AppUpdateDialog.show(this);
+            }
+        });
 
         actions.addView(configButton, new LinearLayout.LayoutParams(0, dp(44), 1));
         actions.addView(loginButton, new LinearLayout.LayoutParams(0, dp(44), 1));
@@ -212,17 +243,21 @@ public final class MainActivity extends Activity {
 
         adapter = new TopicAdapter(this, topics);
         topicListView = new ListView(this);
+        topicListView.setDivider(new ColorDrawable(getColor(R.color.divider)));
         topicListView.setDividerHeight(1);
-        topicListView.setBackgroundColor(Color.rgb(247, 247, 244));
+        topicListView.setBackgroundColor(getColor(R.color.surface));
         moreButton = makeButton("加载更多");
         moreButton.setOnClickListener(v -> refreshGroup(selectedGroup, true));
         topicListView.addFooterView(moreButton, null, false);
         topicListView.setAdapter(adapter);
-        topicListView.setOnTouchListener(this::handleTopicListTouch);
         topicListView.setOnScrollListener(new AbsListView.OnScrollListener() {
             @Override
             public void onScrollStateChanged(AbsListView view, int scrollState) {
-                userScrolling = scrollState != SCROLL_STATE_IDLE;
+                if (scrollState == SCROLL_STATE_TOUCH_SCROLL) {
+                    userScrolling = true;
+                } else if (scrollState == SCROLL_STATE_IDLE) {
+                    userScrolling = false;
+                }
             }
 
             @Override
@@ -247,7 +282,17 @@ public final class MainActivity extends Activity {
             startActivity(intent);
         });
 
-        root.addView(topicListView, new LinearLayout.LayoutParams(
+        FrameLayout content = new FrameLayout(this) {
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent event) {
+                // Intercept a completed horizontal swipe so it cannot also open a topic.
+                return handleGroupSwipe(event) || super.onInterceptTouchEvent(event);
+            }
+        };
+        content.addView(topicListView);
+        startPanel = createStartPanel();
+        content.addView(startPanel);
+        root.addView(content, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1
@@ -256,7 +301,48 @@ public final class MainActivity extends Activity {
         return root;
     }
 
+    private ScrollView createStartPanel() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(24), dp(12), dp(24), dp(48));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        panel.addView(logo, new LinearLayout.LayoutParams(dp(64), dp(64)));
+
+        startTitle = new TextView(this);
+        startTitle.setGravity(Gravity.CENTER);
+        startTitle.setTextColor(getColor(R.color.text_primary));
+        startTitle.setTextSize(20);
+        startTitle.setPadding(0, dp(12), 0, 0);
+        panel.addView(startTitle);
+        startBoards = new TextView(this);
+        startBoards.setGravity(Gravity.CENTER);
+        startBoards.setTextColor(getColor(R.color.text_secondary));
+        startBoards.setTextSize(14);
+        startBoards.setPadding(0, dp(6), 0, dp(20));
+        startBoards.setMaxLines(3);
+        startBoards.setEllipsize(TextUtils.TruncateAt.END);
+        panel.addView(startBoards);
+        startAction = makeButton(getString(R.string.feed_load));
+        startAction.setTextSize(15);
+        paintButton(startAction, true);
+        startAction.setOnClickListener(v -> {
+            if (selectedGroup == null || selectedGroup.boards.isEmpty()) {
+                configButton.performClick();
+            } else {
+                refreshTopics();
+            }
+        });
+        panel.addView(startAction, new LinearLayout.LayoutParams(dp(160), dp(48)));
+        scroll.addView(panel);
+        return scroll;
+    }
+
     private void selectGroup(SubscriptionGroup group, boolean autoRefresh) {
+        userScrolling = false;
         saveScrollPosition();
         selectedGroup = group;
         if (selectedGroup != null) {
@@ -293,16 +379,21 @@ public final class MainActivity extends Activity {
         updateLoadingControls();
         scrollSelectedShortcutIntoView();
 
-        if (cached != null) {
-            status.setText(targetName() + " 已选择，显示上次加载的 " + cached.size() + " 个帖子。");
-        } else {
-            int boardCount = selectedGroup.boards.size();
-            status.setText(selectedGroup.name + " 已选择：" + boardCount + " 个板块。点刷新加载。");
+        if (selectedGroup.boards.isEmpty()) {
+            status.setText(R.string.feed_no_boards);
+            return;
         }
         if (failedTargets.contains(key)) {
-            status.setText(targetName() + " 上次加载未完成，点刷新重试。" + (cached == null ? "" : "已保留原列表。"));
+            status.setText(getString(topics.isEmpty() ? R.string.feed_interrupted
+                    : R.string.feed_interrupted_cached, targetName()));
         } else if (loadingTargets.contains(key)) {
-            status.setText("正在加载 " + targetName() + "...");
+            status.setText(getString(R.string.feed_loading_group, targetName()));
+        } else if (cached == null) {
+            status.setText(getString(R.string.feed_selected, targetName(), selectedGroup.boards.size()));
+        } else if (cached.isEmpty()) {
+            status.setText(getString(R.string.feed_empty, targetName()));
+        } else {
+            status.setText(getString(R.string.feed_cached, targetName(), cached.size()));
         }
 
         if (autoRefresh && !loadedTargets.contains(key) && !loadingTargets.contains(key) && !failedTargets.contains(key)) {
@@ -322,18 +413,22 @@ public final class MainActivity extends Activity {
         }
         String key = groupKey(group);
         if (loadingTargets.contains(key)) { return; }
-        int targetCount = loadMore ? nextTopicTarget(key) : INITIAL_TOPIC_TARGET;
+        int targetCount = !loadMore ? INITIAL_TOPIC_TARGET
+                : failedTargets.contains(key) ? currentTopicTarget(key) : nextTopicTarget(key);
         List<TopicSummary> cached = topicCache.get(key);
         if (loadMore && !failedTargets.contains(key) && cached != null && cached.size() >= MAX_TOPIC_TARGET) {
             targetHasMore.put(key, false);
             updateLoadingControls();
             if (key.equals(targetKey())) {
-                status.setText(group.name + " 已加载到当前上限：" + topics.size() + " 个帖子。");
+                status.setText(getString(R.string.feed_limit, group.name, topics.size()));
             }
             return;
         }
+        // A retry (including after rotation) should resume the same batch, not request another 120.
+        topicTargets.put(key, targetCount);
         loadingTargets.add(key);
         failedTargets.remove(key);
+        verificationSites.remove(key);
         TimelineFeedAggregator.Session activeSession = loadMore ? feedSessions.get(key) : null;
         if (activeSession == null) {
             activeSession = TimelineFeedAggregator.newSession(group.boards);
@@ -341,7 +436,7 @@ public final class MainActivity extends Activity {
         }
         final TimelineFeedAggregator.Session session = activeSession;
         updateLoadingControls();
-        status.setText(loadMore ? "正在加载更多 " + group.name + "..." : "正在加载 " + group.name + "...");
+        status.setText(getString(loadMore ? R.string.feed_loading_more : R.string.feed_loading_group, group.name));
 
         executor.execute(() -> {
             try {
@@ -355,7 +450,6 @@ public final class MainActivity extends Activity {
                         key,
                         group.name,
                         result,
-                        targetCount,
                         loadMore
                 ));
             } catch (Exception error) {
@@ -368,15 +462,16 @@ public final class MainActivity extends Activity {
             String key,
             String name,
             TimelineFeedAggregator.Result result,
-            int targetCount,
             boolean loadMore
     ) {
         if (destroyed) { return; }
         loadingTargets.remove(key);
         if (!isCurrentConfiguration(key)) { return; }
         boolean failed = !result.failures.isEmpty();
+        if (result.verificationSiteId != null) {
+            verificationSites.put(key, result.verificationSiteId);
+        }
         if (failed) { failedTargets.add(key); } else { failedTargets.remove(key); loadedTargets.add(key); }
-        if (!result.topics.isEmpty() || !failed) { topicTargets.put(key, targetCount); }
         targetHasMore.put(key, result.hasMore && result.topics.size() < MAX_TOPIC_TARGET);
         List<TopicSummary> updated = FeedCachePolicy.updated(topicCache.get(key), result.topics, failed);
         if (updated.size() > MAX_TOPIC_TARGET) {
@@ -393,31 +488,30 @@ public final class MainActivity extends Activity {
         adapter.notifyDataSetChanged();
         if (!loadMore && !failed) { topicListView.setSelection(0); }
 
-        if (result.topics.isEmpty() && !result.failures.isEmpty()) {
-            status.setText(name + " 加载失败：" + joinFailures(result.failures)
-                    + (updated.isEmpty() ? "" : "；已保留原列表。"));
+        if (failed) {
+            int message = !result.topics.isEmpty() ? R.string.feed_partial
+                    : updated.isEmpty() ? R.string.feed_failed : R.string.feed_failed_cached;
+            status.setText(getString(message, name, joinFailures(result.failures)));
         } else if (result.topics.isEmpty()) {
-            status.setText(name + " 未解析到帖子。请先登录，或页面结构需要适配。");
-        } else if (!result.failures.isEmpty()) {
-            status.setText(name + " 部分加载失败，已保留可读内容：" + joinFailures(result.failures));
-        } else if (loadMore && Boolean.FALSE.equals(targetHasMore.get(key))) {
-            status.setText(name + " 已加载 " + result.topics.size() + " 个帖子，已到当前末尾。");
-        } else if (loadMore) {
-            status.setText(name + " 已加载更多：" + result.topics.size() + " 个帖子。");
+            status.setText(getString(R.string.feed_empty, name));
         } else {
-            status.setText(name + " 加载完成：" + result.topics.size() + " 个帖子。");
+            int message = !loadMore ? R.string.feed_loaded : !result.hasMore ? R.string.feed_end
+                    : updated.size() >= MAX_TOPIC_TARGET ? R.string.feed_limit : R.string.feed_more;
+            status.setText(getString(message, name, updated.size()));
         }
     }
 
     private void applyLoadFailure(String key, String name, String message) {
         if (destroyed) { return; }
         loadingTargets.remove(key);
+        if (!isCurrentConfiguration(key)) { return; }
         failedTargets.add(key);
         updateLoadingControls();
         if (!key.equals(targetKey())) {
             return;
         }
-        status.setText(name + " 加载失败：" + concise(message));
+        status.setText(getString(topics.isEmpty() ? R.string.feed_failed : R.string.feed_failed_cached,
+                name, concise(message)));
     }
 
     private String targetKey() {
@@ -439,9 +533,34 @@ public final class MainActivity extends Activity {
         if (refreshButton == null || moreButton == null) { return; }
         String key = targetKey();
         boolean loading = loadingTargets.contains(key);
-        refreshButton.setEnabled(!loading);
+        String siteId = verificationSites.get(key);
+        status.setVisibility(siteId == null ? View.VISIBLE : View.GONE);
+        verificationButton.setVisibility(siteId == null ? View.GONE : View.VISIBLE);
+        if (siteId != null) {
+            ForumConnector connector = ConnectorRegistry.byId(siteId);
+            verificationButton.setText(getString(R.string.feed_verify, connector.name()));
+            verificationButton.setOnClickListener(v ->
+                    OriginalWebActivity.open(this, connector.homeUrl(), connector.name()));
+        }
+        refreshButton.setEnabled(!loading && selectedGroup != null && !selectedGroup.boards.isEmpty());
         List<TopicSummary> cached = topicCache.get(key);
-        moreButton.setVisibility(cached == null || cached.isEmpty() ? View.GONE : View.VISIBLE);
+        boolean empty = cached == null || cached.isEmpty();
+        topicListView.setVisibility(empty ? View.GONE : View.VISIBLE);
+        startPanel.setVisibility(empty ? View.VISIBLE : View.GONE);
+        if (empty && selectedGroup != null) {
+            startTitle.setText(selectedGroup.name);
+            List<String> labels = new ArrayList<>();
+            for (int i = 0; i < Math.min(4, selectedGroup.boards.size()); i++) {
+                labels.add(selectedGroup.boards.get(i).sourceLabel);
+            }
+            if (selectedGroup.boards.size() > labels.size()) { labels.add("…"); }
+            startBoards.setText(labels.isEmpty() ? getString(R.string.feed_configure_hint)
+                    : TextUtils.join("  ·  ", labels));
+            startAction.setEnabled(!loading);
+            startAction.setText(loading ? R.string.feed_loading : labels.isEmpty() ? R.string.feed_configure
+                    : failedTargets.contains(key) ? R.string.feed_retry : R.string.feed_load);
+        }
+        moreButton.setVisibility(empty ? View.GONE : View.VISIBLE);
         boolean hasMore = failedTargets.contains(key) || !Boolean.FALSE.equals(targetHasMore.get(key));
         moreButton.setEnabled(!loading && hasMore);
         moreButton.setText(loading ? "正在加载..." : failedTargets.contains(key) ? "重试加载更多"
@@ -507,10 +626,10 @@ public final class MainActivity extends Activity {
         }
         if (selected) {
             button.setTextColor(Color.WHITE);
-            button.setBackgroundColor(Color.rgb(37, 108, 90));
+            button.setBackgroundColor(getColor(R.color.accent));
         } else {
-            button.setTextColor(Color.rgb(32, 33, 36));
-            button.setBackgroundColor(Color.rgb(236, 235, 230));
+            button.setTextColor(getColor(R.color.text_primary));
+            button.setBackgroundColor(getColor(R.color.surface_strong));
         }
     }
 
@@ -529,6 +648,7 @@ public final class MainActivity extends Activity {
         feedSessions.keySet().retainAll(valid);
         topicTargets.keySet().retainAll(valid);
         targetHasMore.keySet().retainAll(valid);
+        verificationSites.keySet().retainAll(valid);
         loadedTargets.retainAll(valid);
         failedTargets.retainAll(valid);
         scrollPositions.keySet().retainAll(valid);
@@ -657,7 +777,7 @@ public final class MainActivity extends Activity {
         return -1;
     }
 
-    private boolean handleTopicListTouch(View view, MotionEvent event) {
+    private boolean handleGroupSwipe(MotionEvent event) {
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
             listTouchDownX = event.getX();
             listTouchDownY = event.getY();

@@ -8,6 +8,8 @@ import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.junit.Test;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
@@ -17,6 +19,32 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class ForumHtmlParsersTest {
+    @Test
+    public void s1StructuredRowsKeepShortTitlesAndSortByExactTimestampWhenPresent() {
+        Document document = Jsoup.parse("<table><tbody id='normalthread_123'><tr>"
+                + "<th><a class='xst' href='thread-123-1-1.html'>求助</a></th>"
+                + "<td class='by'><em><a><span title='2026-6-8 17:50'>3 分钟前</span></a></em></td>"
+                + "</tr></tbody></table>", "https://stage1st.com/2b/");
+        List<TopicSummary> topics = ForumHtmlParsers.extractTopics(
+                document, "s1", "https://stage1st.com/2b/forum-157-1.html", "S1");
+        assertEquals(1, topics.size());
+        assertEquals("求助", topics.get(0).title);
+        assertEquals("S1 · 3 分钟前", topics.get(0).meta);
+        assertEquals(ForumHtmlParsers.parseTimeMillis("2026-6-8 17:50"), topics.get(0).sortTimeMillis);
+    }
+
+    @Test
+    public void yearlessDatesAndSecondsSortCorrectlyAtShanghaiNewYear() {
+        Clock now = Clock.fixed(Instant.parse("2025-12-31T16:01:00Z"), ZoneId.of("UTC"));
+        long previous = Instant.parse("2025-12-31T15:59:58Z").toEpochMilli();
+        assertEquals(previous, ForumHtmlParsers.parseTimeMillis("12-31 23:59:58", now));
+        assertEquals(previous, ForumHtmlParsers.parseTimeMillis("昨天 23:59:58", now));
+        assertEquals(previous, ForumHtmlParsers.parseTimeMillis("2025/12/31 23:59:58", now));
+        assertEquals(previous + 3000, ForumHtmlParsers.parseTimeMillis("1-1 00:00:01", now));
+        assertEquals(previous + 3000, ForumHtmlParsers.parseTimeMillis("59 秒前", now));
+        assertEquals(0, ForumHtmlParsers.parseTimeMillis("1-1 00:00:61", now));
+    }
+
     @Test
     public void malformedDatesAreUnknownInsteadOfFailingTheEntirePage() {
         assertEquals(0L, ForumHtmlParsers.parseTimeMillis("2026-13-40 25:61"));

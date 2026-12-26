@@ -1,5 +1,6 @@
 package dev.bbsfusion.site;
 
+import dev.bbsfusion.core.BoardCatalog;
 import dev.bbsfusion.core.BoardDefinition;
 import dev.bbsfusion.core.Post;
 import dev.bbsfusion.core.Poll;
@@ -20,6 +21,72 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class LinuxDoConnectorTest {
+    @Test
+    public void keepsQuoteOnlyPostsInJsonAndRssWithoutMergingDifferentQuotes() throws Exception {
+        String quote = "<aside class='quote'><blockquote>第一段</blockquote></aside>";
+        Post post = parseSinglePost(new JSONObject().put("post_number", 6).put("cooked", quote));
+        assertEquals("引用：第一段", post.replyContext);
+        assertEquals(6, post.floorNumber);
+        String xml = "<rss><channel><description><![CDATA[" + quote + "]]></description>"
+                + "<item><description><![CDATA[<blockquote>第二段</blockquote>]]></description></item>"
+                + "</channel></rss>";
+        TopicDetail detail = LinuxDoConnector.parseTopicFromRss(
+                Jsoup.parse(xml, "https://linux.do/", Parser.xmlParser()), "https://linux.do/t/topic/1");
+        assertEquals(2, detail.posts.size());
+        assertEquals("引用：第一段", detail.posts.get(0).replyContext);
+        assertEquals("引用：第二段", detail.posts.get(1).replyContext);
+    }
+
+    @Test
+    public void ordersKnownFloorsWithoutMovingUnnumberedRowsOrInventingAuthors() throws Exception {
+        JSONArray posts = new JSONArray()
+                .put(new JSONObject().put("post_number", 43).put("cooked", "第三条"))
+                .put(new JSONObject().put("cooked", "中间条目"))
+                .put(new JSONObject().put("post_number", 41).put("cooked", "第一条"));
+        JSONObject root = new JSONObject().put("post_stream", new JSONObject().put("posts", posts));
+        TopicDetail detail = LinuxDoConnector.parseTopicFromJson(root, "https://linux.do/t/topic/1", 3);
+        assertEquals(41, detail.posts.get(0).floorNumber);
+        assertEquals(0, detail.posts.get(1).floorNumber);
+        assertEquals("未知作者", detail.posts.get(1).author);
+        assertEquals(43, detail.posts.get(2).floorNumber);
+    }
+
+    @Test
+    public void retainsInTopicLinkTextAndRemovesOnlyTheRssFooter() {
+        String xml = "<rss><channel><item><description><![CDATA["
+                + "<p>请看<a href='/t/topic/1/4'>第四楼的方案</a></p>"
+                + "<a href='/t/topic/1'>阅读完整话题</a>]]></description></item></channel></rss>";
+        TopicDetail detail = LinuxDoConnector.parseTopicFromRss(
+                Jsoup.parse(xml, "https://linux.do/", Parser.xmlParser()), "https://linux.do/t/topic/1");
+        assertEquals("请看第四楼的方案", detail.posts.get(0).content);
+    }
+
+    @Test
+    public void missingReplyCountsStayUnknownAndInvalidActivityUsesLastPost() throws Exception {
+        JSONObject topic = new JSONObject().put("title", "主题").put("id", 123)
+                .put("bumped_at", "invalid").put("last_posted_at", "2026-06-08T12:00:00Z");
+        JSONObject root = new JSONObject().put("topic_list",
+                new JSONObject().put("topics", new JSONArray().put(topic)));
+        TopicSummary item = LinuxDoConnector.parseTopicsFromJson(root,
+                BoardCatalog.defaultBoardForSite("linuxdo")).get(0);
+        assertFalse(item.meta.contains("回复"));
+        assertEquals(java.time.Instant.parse("2026-06-08T12:00:00Z").toEpochMilli(), item.sortTimeMillis);
+    }
+
+    @Test
+    public void countsRepliesFromAllPostsWhenDiscourseSuppliesBothCounts() throws Exception {
+        JSONArray topics = new JSONArray()
+                .put(new JSONObject().put("title", "主题一").put("id", 123)
+                        .put("posts_count", 54).put("reply_count", 6))
+                .put(new JSONObject().put("title", "主题二").put("id", 124)
+                        .put("reply_count", 2));
+        JSONObject root = new JSONObject().put("topic_list", new JSONObject().put("topics", topics));
+        List<TopicSummary> items = LinuxDoConnector.parseTopicsFromJson(root,
+                BoardCatalog.defaultBoardForSite("linuxdo"));
+        assertTrue(items.get(0).meta.endsWith("53 回复"));
+        assertTrue(items.get(1).meta.endsWith("2 回复"));
+    }
+
     @Test
     public void countsPagesFromStreamIdsWithoutTreatingPostNumbersAsOffsets() throws Exception {
         org.json.JSONArray ids = new org.json.JSONArray();
@@ -59,7 +126,7 @@ public final class LinuxDoConnectorTest {
                 .put("options", new JSONArray()
                         .put(new JSONObject().put("html", "<b>Linux</b>").put("votes", 2))
                         .put(new JSONObject().put("html", "Windows").put("votes", 0)));
-        Post post = parsePollPost(new JSONObject().put("post_number", 42).put("cooked", "")
+        Post post = parseSinglePost(new JSONObject().put("post_number", 42).put("cooked", "")
                 .put("polls", new JSONArray().put(poll)));
 
         assertEquals("", post.content);
@@ -81,7 +148,7 @@ public final class LinuxDoConnectorTest {
                 .put("voters", 123).put("options", new JSONArray()
                         .put(new JSONObject().put("html", "旅行"))
                         .put(new JSONObject().put("html", "阅读")));
-        Post post = parsePollPost(new JSONObject().put("cooked", cooked)
+        Post post = parseSinglePost(new JSONObject().put("cooked", cooked)
                 .put("polls", new JSONArray().put(poll)));
 
         assertEquals(1, post.polls.size());
@@ -103,7 +170,7 @@ public final class LinuxDoConnectorTest {
                         .put(new JSONObject().put("html", "<img alt='图案甲' src='/one.png'>").put("votes", -1))
                         .put(new JSONObject().put("html", "第二项").put("votes", "unknown"))
                         .put(new JSONObject().put("html", "第三项").put("votes", JSONObject.NULL)));
-        Post post = parsePollPost(new JSONObject().put("polls", new JSONArray().put(poll)));
+        Post post = parseSinglePost(new JSONObject().put("polls", new JSONArray().put(poll)));
 
         assertEquals(3, post.polls.get(0).options.size());
         assertEquals("图案甲", post.polls.get(0).options.get(0).text);
@@ -157,7 +224,7 @@ public final class LinuxDoConnectorTest {
         assertEquals("第二个问题", detail.posts.get(1).polls.get(0).question);
     }
 
-    private static Post parsePollPost(JSONObject post) throws Exception {
+    private static Post parseSinglePost(JSONObject post) throws Exception {
         JSONObject root = new JSONObject().put("title", "主题").put("post_stream",
                 new JSONObject().put("posts", new JSONArray().put(post)));
         TopicDetail detail = LinuxDoConnector.parseTopicFromJson(root, "https://linux.do/t/topic/1");

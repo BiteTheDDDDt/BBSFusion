@@ -21,6 +21,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -125,12 +126,12 @@ public final class V2exConnector implements ForumConnector {
 
     static TopicDetail parseTopic(JSONObject topic, JSONArray replies, String url) {
         List<Post> posts = new ArrayList<>();
+        String title = topic == null || topic.isNull("title") ? "" : topic.optString("title", "").trim();
         if (topic != null) {
-            ParsedContent content = parsedContent(
-                    topic.optString("content_rendered", ""),
-                    topic.optString("content", "")
-            );
-            if (!content.text.isEmpty() || !content.imageUrls.isEmpty()) {
+            ParsedContent content = parsedContent(topic);
+            // The title is allowed to be the entire question. Keep the author's
+            // opening floor without repeating the title in the body.
+            if (!title.isEmpty() || !content.isEmpty()) {
                 JSONObject member = topic.optJSONObject("member");
                 posts.add(new Post(
                         memberName(member, "楼主"),
@@ -145,23 +146,20 @@ public final class V2exConnector implements ForumConnector {
             }
         }
 
-        int receivedReplies = 0;
+        int readableReplies = 0;
         for (int i = 0; i < replies.length(); i++) {
             JSONObject reply = replies.optJSONObject(i);
             if (reply == null) {
                 continue;
             }
-            receivedReplies++;
-            ParsedContent content = parsedContent(
-                    reply.optString("content_rendered", ""),
-                    reply.optString("content", "")
-            );
-            if (content.text.isEmpty() && content.imageUrls.isEmpty()) {
+            ParsedContent content = parsedContent(reply);
+            if (content.isEmpty()) {
                 continue;
             }
+            readableReplies++;
             JSONObject member = reply.optJSONObject("member");
             posts.add(new Post(
-                    memberName(member, "楼层 " + (i + 2)),
+                    memberName(member, "未知作者"),
                     memberAvatar(member),
                     postMeta(reply),
                     content.replyContext,
@@ -172,9 +170,9 @@ public final class V2exConnector implements ForumConnector {
             ));
         }
 
-        String title = topic == null ? "" : topic.optString("title", "").trim();
         int expectedReplies = topic == null ? -1 : topic.optInt("replies", -1);
-        int lastPage = expectedReplies >= 0 && receivedReplies >= expectedReplies ? 1 : 0;
+        int lastPage = expectedReplies >= 0 && readableReplies >= expectedReplies
+                && readableReplies == replies.length() ? 1 : 0;
         return new TopicDetail(title.isEmpty() ? "帖子详情" : title, url, posts, 1, false, lastPage, 0);
     }
 
@@ -232,6 +230,11 @@ public final class V2exConnector implements ForumConnector {
         return matcher.find() ? matcher.group(1) : "";
     }
 
+    private static ParsedContent parsedContent(JSONObject post) {
+        return parsedContent(post.isNull("content_rendered") ? "" : post.optString("content_rendered", ""),
+                post.isNull("content") ? "" : post.optString("content", ""));
+    }
+
     static ParsedContent parsedContent(String rendered, String fallback) {
         String html = rendered == null || rendered.trim().isEmpty() ? fallback : rendered;
         Document document = Jsoup.parse(html == null ? "" : html, HOME_URL);
@@ -256,7 +259,7 @@ public final class V2exConnector implements ForumConnector {
             image.remove();
         }
         String text = HtmlText.textWithLineBreaks(document.body());
-        if (text.isEmpty() && fallback != null) {
+        if (text.isEmpty() && imageUrls.isEmpty() && replyContext.isEmpty() && fallback != null) {
             text = HtmlText.cleanInline(fallback);
         }
         return new ParsedContent(text, replyContext, imageUrls, inlineImages);
@@ -287,7 +290,7 @@ public final class V2exConnector implements ForumConnector {
                         + " " + image.attr("class")
                         + " " + image.attr("alt")
                         + " " + image.attr("title")
-        ).toLowerCase();
+        ).toLowerCase(Locale.ROOT);
         return value.contains("emoji")
                 || value.contains("emoticon")
                 || value.contains("twemoji")
@@ -387,6 +390,10 @@ public final class V2exConnector implements ForumConnector {
         final String replyContext;
         final List<String> imageUrls;
         final List<Post.InlineImage> inlineImages;
+
+        boolean isEmpty() {
+            return text.isEmpty() && replyContext.isEmpty() && imageUrls.isEmpty() && inlineImages.isEmpty();
+        }
 
         ParsedContent(
                 String text,

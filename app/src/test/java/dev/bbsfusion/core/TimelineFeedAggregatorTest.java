@@ -16,6 +16,93 @@ import static org.junit.Assert.assertTrue;
 
 public final class TimelineFeedAggregatorTest {
     @Test
+    public void anOldPinnedTopicDoesNotHideNewerPagesOfAnActiveBoard() {
+        BoardDefinition s1 = board("s1", "157");
+        BoardDefinition nga = board("nga", "-7");
+        FakeFetcher fetcher = new FakeFetcher()
+                .page(s1, 1, topics("s1", 5, 110, 100))
+                .page(s1, 2, topics("s1", 99, 95, 88))
+                .page(nga, 1, topics("nga", 90, 80, 70));
+        TimelineFeedAggregator.Session session = TimelineFeedAggregator.newSession(Arrays.asList(s1, nga));
+
+        TimelineFeedAggregator.Result first = session.load(fetcher, 4, 2, 4);
+        assertEquals(Arrays.asList(minute(110), minute(100), minute(99), minute(95)), times(first.topics));
+        assertEquals(2, fetcher.calls(s1));
+        assertEquals(1, fetcher.calls(nga));
+        assertEquals(minute(88), first.watermarkMillis);
+
+        TimelineFeedAggregator.Result end = session.load(fetcher, 10, 2, 10);
+        assertEquals(9, end.topics.size());
+        assertEquals(minute(5), end.topics.get(8).sortTimeMillis);
+        assertFalse(end.hasMore);
+    }
+
+    @Test
+    public void untimedCopyCannotReplaceATimedTopicBelowTheWatermark() {
+        BoardDefinition latest = board("linuxdo", "latest");
+        BoardDefinition category = board("linuxdo", "category");
+        BoardDefinition nga = board("nga", "-7");
+        TopicSummary timed = topic("linuxdo", "shared", 5);
+        TopicSummary untimed = topic("linuxdo", "shared", 0);
+        FakeFetcher fetcher = new FakeFetcher()
+                .page(latest, 1, Collections.singletonList(timed))
+                .page(category, 1, Collections.singletonList(untimed))
+                .page(nga, 1, topics("nga", 90, 80));
+        TimelineFeedAggregator.Session session = TimelineFeedAggregator.newSession(Arrays.asList(latest, category, nga));
+
+        TimelineFeedAggregator.Result first = session.load(fetcher, 4, 1, 4);
+        assertEquals(Arrays.asList(minute(90), minute(80)), times(first.topics));
+        assertTrue(first.hasMore);
+
+        TimelineFeedAggregator.Result end = session.load(fetcher, 4, 1, 4);
+        assertEquals(3, end.topics.size());
+        assertEquals(timed, end.topics.get(2));
+        assertFalse(end.hasMore);
+    }
+
+    @Test
+    public void aPageOfOverlappingRowsDoesNotPermanentlyEndTheFeed() {
+        BoardDefinition s1 = board("s1", "157");
+        FakeFetcher fetcher = new FakeFetcher()
+                .page(s1, 1, topics("s1", 100, 90, 80))
+                .page(s1, 2, topics("s1", 90, 80))
+                .page(s1, 3, topics("s1", 70, 60))
+                .page(s1, 4, topics("s1", 70, 60));
+        TimelineFeedAggregator.Session session = TimelineFeedAggregator.newSession(Collections.singletonList(s1));
+        TimelineFeedAggregator.Result first = session.load(fetcher, 5, 2, 5);
+        assertTrue(first.hasMore);
+        assertEquals(3, first.topics.size());
+        TimelineFeedAggregator.Result end = session.load(fetcher, 6, 3, 6);
+        assertEquals(5, end.topics.size());
+        assertFalse(end.hasMore);
+        assertEquals(Arrays.asList(1, 2, 3, 4), fetcher.requestedPages);
+    }
+
+    @Test
+    public void recoveringBoardCannotHideReadPostsWhenTheRetryBudgetRunsOut() {
+        BoardDefinition s1 = board("s1", "157");
+        BoardDefinition nga = board("nga", "-7");
+        TimelineFeedAggregator.Session session = TimelineFeedAggregator.newSession(Arrays.asList(s1, nga));
+        TimelineFeedAggregator.Result partial = session.load((board, page) -> {
+            if (board == s1) { throw new java.io.IOException("offline"); }
+            return topics("nga", 100, 90);
+        }, 4, 1, 4);
+        assertEquals(Arrays.asList(minute(100), minute(90)), times(partial.topics));
+
+        FakeFetcher retry = new FakeFetcher().page(s1, 1, topics("s1", 120, 110))
+                .page(s1, 2, topics("s1", 108, 106));
+        TimelineFeedAggregator.Result recovered = session.load(retry, 4, 1, 4);
+        assertTrue(recovered.failures.isEmpty());
+        assertTrue(recovered.hasMore);
+        assertEquals(Arrays.asList(minute(120), minute(110), minute(100), minute(90)), times(recovered.topics));
+
+        TimelineFeedAggregator.Result more = session.load(retry, 6, 1, 6);
+        assertEquals(Arrays.asList(1, 2), retry.requestedPages);
+        assertEquals(Arrays.asList(minute(120), minute(110), minute(108), minute(106), minute(100), minute(90)),
+                times(more.topics));
+    }
+
+    @Test
     public void verificationStopsOnlyThatSiteUntilExplicitRetry() {
         BoardDefinition first = board("s1", "157");
         BoardDefinition second = board("s1", "75");

@@ -22,6 +22,59 @@ import static org.junit.Assert.assertTrue;
 
 public final class LinuxDoConnectorTest {
     @Test
+    public void streamPagesReusePreloadedRepliesWithoutRepeatingThem() throws Exception {
+        JSONArray ids = new JSONArray();
+        JSONArray rows = new JSONArray();
+        for (int i = 1; i <= 23; i++) {
+            ids.put(1000 + i);
+            rows.put(new JSONObject().put("id", 1000 + i).put("post_number", i + 2).put("cooked", "正文" + i));
+        }
+        JSONObject root = new JSONObject().put("title", "主题").put("post_stream",
+                new JSONObject().put("stream", ids).put("posts", rows));
+        LinuxDoConnector.MissingPostsFetcher unused = missing -> {
+            throw new AssertionError("Unexpected lookup " + missing);
+        };
+        TopicDetail first = LinuxDoConnector.readStreamPage(root, "https://linux.do/t/topic/1", 1, unused);
+        TopicDetail second = LinuxDoConnector.readStreamPage(root, "https://linux.do/t/topic/1", 2, unused);
+        assertEquals(20, first.posts.size());
+        assertEquals(22, first.posts.get(19).floorNumber);
+        assertEquals(3, second.posts.size());
+        assertEquals(23, second.posts.get(0).floorNumber);
+        assertTrue(second.isConfirmedLastPage());
+    }
+
+    @Test
+    public void incompletePreloadRequestsOnlyMissingIdsAndIgnoresOtherReplies() throws Exception {
+        JSONObject opener = new JSONObject().put("id", 101).put("post_number", 1).put("cooked", "主楼");
+        JSONObject reply = new JSONObject().put("id", 102).put("post_number", 4).put("cooked", "回复");
+        JSONObject unrelated = new JSONObject().put("id", 999).put("post_number", 5).put("cooked", "其他");
+        JSONObject root = new JSONObject().put("post_stream", new JSONObject()
+                .put("stream", new JSONArray("[101,102]")).put("posts", new JSONArray().put(reply)));
+        TopicDetail page = LinuxDoConnector.readStreamPage(root, "https://linux.do/t/topic/1", 1, missing -> {
+            assertEquals(List.of("101"), missing);
+            return new JSONArray().put(unrelated).put(opener);
+        });
+        assertEquals(2, page.posts.size());
+        assertEquals("主楼", page.posts.get(0).content);
+        assertEquals(4, page.posts.get(1).floorNumber);
+        assertTrue(page.isConfirmedLastPage());
+    }
+
+    @Test
+    public void missingOrUnreadableFinalReplyCannotCertifyAnEarlierReplyAsLast() throws Exception {
+        JSONObject opener = new JSONObject().put("id", 101).put("post_number", 1).put("cooked", "主楼");
+        JSONObject hidden = new JSONObject().put("id", 102).put("post_number", 2).put("cooked", "");
+        JSONObject root = new JSONObject().put("post_stream", new JSONObject()
+                .put("stream", new JSONArray("[101,102]")).put("posts", new JSONArray().put(opener)));
+        for (JSONArray extra : List.of(new JSONArray(), new JSONArray().put(hidden))) {
+            TopicDetail page = LinuxDoConnector.readStreamPage(root, "https://linux.do/t/topic/1", 1,
+                    missing -> extra);
+            assertEquals(1, page.posts.size());
+            assertFalse(page.isConfirmedLastPage());
+        }
+    }
+
+    @Test
     public void keepsQuoteOnlyPostsInJsonAndRssWithoutMergingDifferentQuotes() throws Exception {
         String quote = "<aside class='quote'><blockquote>第一段</blockquote></aside>";
         Post post = parseSinglePost(new JSONObject().put("post_number", 6).put("cooked", quote));
@@ -414,6 +467,17 @@ public final class LinuxDoConnectorTest {
         assertEquals("一楼", detail.posts.get(0).content);
         assertEquals("bob", detail.posts.get(1).author);
         assertEquals("二楼", detail.posts.get(1).content);
+    }
+
+    @Test
+    public void shortReplyLinkKeepsTopicIdForJsonAndRss() {
+        String url = "https://linux.do/t/201/4?u=alice#post_4";
+        assertEquals("201", LinuxDoConnector.topicIdFromUrl(url));
+        assertEquals(List.of("https://linux.do/t/201.json"), LinuxDoConnector.jsonUrlsForTopic(url));
+        assertEquals(List.of("https://linux.do/t/201.rss"), LinuxDoConnector.rssUrlsForTopic(url));
+        assertEquals("https://linux.do/t/2026-news/201.json",
+                LinuxDoConnector.jsonUrlForTopic("/t/2026-news/201/4"));
+        assertEquals("", LinuxDoConnector.topicIdFromUrl("https://linux.do/latest?ref=/t/201"));
     }
 
     @Test

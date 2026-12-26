@@ -15,6 +15,14 @@ import static org.junit.Assert.assertTrue;
 
 public final class NgaConnectorTest {
     @Test
+    public void keepsOrdinaryBracketLabelsAndComparisonsAlongsideMarkup() {
+        String content = "[BUG][iOS][HTTP 404] 1 &lt; 2 且 5 &gt; 4[br]"
+                + "[b]输入[/b] &lt;code&gt;，结果 3 < 4 且 7 > 6";
+        assertEquals("[BUG][iOS][HTTP 404] 1 < 2 且 5 > 4\n输入 <code>，结果 3 < 4 且 7 > 6",
+                NgaConnector.parseApiContent(new JSONObject(), content).text);
+    }
+
+    @Test
     public void zeroTotalPageFallsBackToRowsAndPageSize() throws Exception {
         JSONObject root = apiPage(19).put("currentPage", 1).put("totalPage", 0)
                 .put("perPage", 20).put("vrows", 35);
@@ -192,6 +200,10 @@ public final class NgaConnectorTest {
 
     @Test
     public void buildsWebFallbackBoardPageUrls() {
+        assertEquals("https://bbs.nga.cn/thread.php?stid=46&page=3",
+                NgaConnector.pagedBoardUrl("https://bbs.nga.cn/thread.php?stid=46#rows", 3));
+        assertEquals("https://bbs.nga.cn/thread.php?stid=46&page=1",
+                NgaConnector.pagedBoardUrl("https://bbs.nga.cn/thread.php?stid=46&page=7", 1));
         assertEquals(
                 "https://bbs.nga.cn/thread.php?fid=-7&page=3",
                 NgaConnector.pagedBoardUrl("https://bbs.nga.cn/thread.php?fid=-7", 3)

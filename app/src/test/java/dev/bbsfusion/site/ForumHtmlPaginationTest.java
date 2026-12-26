@@ -8,6 +8,14 @@ import static org.junit.Assert.*;
 public final class ForumHtmlPaginationTest {
     private static final String URL = "https://stage1st.com/2b/thread-12-1-1.html";
 
+    @Test public void emptyPageWithNavigationIsNotAReadableLastPost() {
+        TopicDetail detail = parse("<h1>主题标题</h1><div class='pg'><strong>2</strong>"
+                + "<label><span title='共 2 页'> / 2 页</span></label></div>", 2);
+        assertTrue(detail.posts.isEmpty());
+        assertFalse(detail.isConfirmedLastPage());
+        assertEquals(2, detail.lastPage);
+    }
+
     @Test public void readsDesktopFloorsAndFullFirstPageSizeWithoutDoubleCountingContainers() {
         String html = "<div id='post_100'><table id='pid100'><tr><td><div class='pi'><strong>"
                 + "<a id='postnum100'>楼主</a></strong></div><div class='t_f'>opening</div>"

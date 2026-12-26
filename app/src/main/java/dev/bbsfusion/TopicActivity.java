@@ -39,6 +39,7 @@ import dev.bbsfusion.core.Post;
 import dev.bbsfusion.core.Poll;
 import dev.bbsfusion.core.TopicDetail;
 import dev.bbsfusion.core.TopicNavigation;
+import dev.bbsfusion.core.TopicPages;
 import dev.bbsfusion.core.ImageRequestPolicy;
 import dev.bbsfusion.core.ImageLoadFailure;
 import dev.bbsfusion.ui.WindowInsetsHelper;
@@ -73,9 +74,12 @@ public final class TopicActivity extends Activity {
     private final Set<HttpURLConnection> imageConnections = ConcurrentHashMap.newKeySet();
     private BindingToken bindingToken;
 
-    private final List<Post> posts = new ArrayList<>();
+    private TopicPages pages = new TopicPages();
     // No Activity reference. Reuse this bounded cache only across recreation of the same topic.
     private static final class ImageCache extends LruCache<String, Bitmap> {
+        // ListView can rebind the same failed row many times without a user retry.
+        final LruCache<String, String> bodyFailures = new LruCache<>(128);
+
         ImageCache() { super(16 * 1024 * 1024); }
 
         @Override protected int sizeOf(String key, Bitmap bitmap) {
@@ -88,6 +92,7 @@ public final class TopicActivity extends Activity {
     private TextView titleView;
     private TextView statusView;
     private Button loadMoreButton;
+    private Button previousButton;
     private Button retryButton;
     private Button jumpButton;
     private AlertDialog jumpDialog;
@@ -102,9 +107,6 @@ public final class TopicActivity extends Activity {
     private ForumConnector connector;
     private String topicUrl;
     private String initialTitle;
-    private int firstLoadedPage = 1;
-    private boolean hasSiteFloorNumbers;
-    private TopicDetail latestPage;
     private PageRequest retryRequest;
     private boolean isLoadingPage;
 
@@ -124,10 +126,7 @@ public final class TopicActivity extends Activity {
             ReadingState state = (ReadingState) retained;
             imageCache = state.imageCache;
             imageGeneration = state.imageGeneration;
-            posts.addAll(state.posts);
-            firstLoadedPage = state.firstPage;
-            latestPage = state.latestPage;
-            hasSiteFloorNumbers = state.hasSiteFloorNumbers;
+            pages = state.pages;
             retryRequest = state.retryRequest;
             pageFailed = retryRequest != null;
             retryButton.setText(pageFailed ? "重试" : "刷新");
@@ -139,7 +138,7 @@ public final class TopicActivity extends Activity {
             postsList.post(() -> restoringPosition = false);
             statusView.setText(pageFailed
                     ? "已恢复阅读位置，上次加载未完成，点击重试。"
-                    : "已恢复阅读位置，共 " + posts.size() + " 段内容。");
+                    : "已恢复阅读位置，共 " + pages.size() + " 段内容。");
         } else if (savedInstanceState != null) {
             // Process recreation has no retained posts. Wait for an explicit refresh.
             statusView.setText("阅读内容已释放，点击刷新重新加载。");
@@ -166,17 +165,13 @@ public final class TopicActivity extends Activity {
     @Override
     public Object onRetainNonConfigurationInstance() {
         View first = postsList.getChildAt(0);
-        return new ReadingState(posts, firstLoadedPage, latestPage, hasSiteFloorNumbers,
-                titleView.getText().toString(),
+        return new ReadingState(pages, titleView.getText().toString(),
                 postsList.getFirstVisiblePosition(), first == null ? 0 : first.getTop(), retryRequest,
                 imageCache, imageGeneration);
     }
 
     private static final class ReadingState {
-        final List<Post> posts;
-        final int firstPage;
-        final TopicDetail latestPage;
-        final boolean hasSiteFloorNumbers;
+        final TopicPages pages;
         final String title;
         final int position;
         final int offset;
@@ -184,13 +179,9 @@ public final class TopicActivity extends Activity {
         final ImageCache imageCache;
         final int imageGeneration;
 
-        ReadingState(List<Post> posts, int firstPage, TopicDetail latestPage,
-                boolean hasSiteFloorNumbers, String title,
+        ReadingState(TopicPages pages, String title,
                 int position, int offset, PageRequest retryRequest, ImageCache imageCache, int imageGeneration) {
-            this.posts = new ArrayList<>(posts);
-            this.firstPage = firstPage;
-            this.latestPage = latestPage;
-            this.hasSiteFloorNumbers = hasSiteFloorNumbers;
+            this.pages = pages;
             this.title = title;
             this.position = position;
             this.offset = offset;
@@ -200,17 +191,17 @@ public final class TopicActivity extends Activity {
         }
     }
 
-    private static final class PageRequest {
-        final int page;
-        final boolean append;
-        final int floor;
-        final boolean last;
+    private enum Load { REFRESH, PREVIOUS, NEXT, FLOOR, LAST }
 
-        PageRequest(int page, boolean append, int floor, boolean last) {
-            this.page = page;
-            this.append = append;
-            this.floor = floor;
-            this.last = last;
+    private static final class PageRequest {
+        final Load kind;
+        final int page;
+        final int floor;
+
+        PageRequest(Load kind, int destination) {
+            this.kind = kind;
+            this.page = kind == Load.FLOOR ? 0 : destination;
+            this.floor = kind == Load.FLOOR ? destination : 0;
         }
     }
 
@@ -236,7 +227,7 @@ public final class TopicActivity extends Activity {
         Button back = makeButton("返回");
         back.setOnClickListener(v -> finish());
         Button open = makeButton("原站");
-        open.setOnClickListener(v -> OriginalWebActivity.open(this, topicUrl, connector.name()));
+        open.setOnClickListener(v -> OriginalWebActivity.open(this, originalUrl(visiblePage()), connector.name()));
         retryButton = makeButton("刷新");
         retryButton.setOnClickListener(v -> {
             if (pageFailed) {
@@ -273,11 +264,11 @@ public final class TopicActivity extends Activity {
         postsList.setDividerHeight(1);
         postsList.setPadding(0, 0, 0, dp(24));
         postAdapter = new BaseAdapter() {
-            @Override public int getCount() { return posts.size(); }
-            @Override public Post getItem(int position) { return posts.get(position); }
+            @Override public int getCount() { return pages.size(); }
+            @Override public Post getItem(int position) { return pages.get(position); }
             @Override public long getItemId(int position) { return position; }
             @Override public View getView(int position, View convertView, ViewGroup parent) {
-                return createPostView(getItem(position), floorAt(position), convertView);
+                return createPostView(getItem(position), pages.floorAt(position), pages.pageAt(position), convertView);
             }
         };
         postsList.setAdapter(postAdapter);
@@ -290,6 +281,7 @@ public final class TopicActivity extends Activity {
                 if (state == SCROLL_STATE_IDLE) { userScrolling = false; }
             }
             @Override public void onScroll(AbsListView view, int first, int visible, int total) {
+                updateLoadMoreButton();
                 if (userScrolling && !restoringPosition && total > 0 && first + visible >= total - 2) {
                     maybeAutoLoadMore();
                 }
@@ -302,21 +294,22 @@ public final class TopicActivity extends Activity {
                 1
         ));
 
-        loadMoreButton = makeButton("加载更多");
-        loadMoreButton.setVisibility(View.GONE);
-        loadMoreButton.setEnabled(false);
-        loadMoreButton.setOnClickListener(v -> loadNextPage());
-        root.addView(loadMoreButton, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(44)
-        ));
+        LinearLayout pagination = new LinearLayout(this);
+        previousButton = makeButton(getString(R.string.topic_previous));
+        previousButton.setOnClickListener(v -> goToAdjacentPage(-1));
+        loadMoreButton = makeButton(getString(R.string.topic_more));
+        loadMoreButton.setOnClickListener(v -> goToAdjacentPage(1));
+        pagination.addView(previousButton, new LinearLayout.LayoutParams(0, dp(44), 1));
+        pagination.addView(loadMoreButton, new LinearLayout.LayoutParams(0, dp(44), 1));
+        root.addView(pagination);
+        updateLoadMoreButton();
 
         return root;
     }
 
     private void loadTopic() {
         if (isLoadingPage || destroyed) { return; }
-        loadTopicPage(new PageRequest(1, false, 0, false));
+        loadTopicPage(new PageRequest(Load.REFRESH, 1));
     }
 
     private void loadTopicPage(PageRequest request) {
@@ -326,11 +319,11 @@ public final class TopicActivity extends Activity {
         isLoadingPage = true;
         pageFailed = false;
         retryRequest = request;
-        TopicDetail current = latestPage;
+        TopicDetail current = pages.latest();
         int generation = ++requestGeneration;
         retryButton.setEnabled(false);
         updateLoadMoreButton();
-        statusView.setText(request.last ? "正在定位最后一楼..."
+        statusView.setText(request.kind == Load.LAST ? "正在定位最后一楼..."
                 : request.floor > 0 ? "正在定位第 " + request.floor + " 楼..."
                 : "正在加载 " + connector.name() + " 帖子...");
         executor.execute(() -> {
@@ -342,41 +335,51 @@ public final class TopicActivity extends Activity {
                     return connector.fetchTopicPage(topicUrl, page);
                 };
                 TopicDetail detail;
-                if (request.last) {
+                if (request.kind == Load.LAST) {
                     detail = TopicNavigation.findLastPage(current, fetcher);
                 } else if (request.floor > 0) {
                     detail = TopicNavigation.findFloor(current, request.floor, fetcher);
                 } else {
                     detail = fetcher.fetch(request.page);
-                    if (detail.posts.isEmpty() && (!request.append || current.lastPage >= request.page
+                    if (detail.posts.isEmpty() && (request.kind != Load.NEXT || current.lastPage >= request.page
                             || detail.lastPage >= request.page || detail.hasMore)) {
                         throw new IOException("未读取到帖子内容，请重试或打开原站。");
                     }
                     // A forum may clamp a request past the end back to the current page.
                     // Never append a later page across a gap, even if it is the last one.
-                    if (request.append && detail.pageNumber != request.page
-                            && !(detail.pageNumber == current.pageNumber && detail.isConfirmedLastPage())) {
+                    if (detail.pageNumber != request.page && !(request.kind == Load.NEXT
+                            && detail.pageNumber == current.pageNumber && detail.isConfirmedLastPage())) {
                         throw new IOException("原站返回的页码不一致，请重试或刷新。");
                     }
                 }
                 mainHandler.post(() -> {
                     if (destroyed || generation != requestGeneration) { return; }
+                    if ((request.kind == Load.PREVIOUS || request.kind == Load.NEXT)
+                            && detail.pageNumber == request.page && pages.repeatsLoadedFloors(detail)) {
+                        pageLoadFailed(new IOException("原站重复返回已读楼层，请重试或刷新。"));
+                        return;
+                    }
                     isLoadingPage = false;
                     retryRequest = null;
                     retryButton.setEnabled(true);
                     retryButton.setText("刷新");
-                    if (request.append) {
+                    if (request.kind == Load.NEXT) {
                         appendTopic(detail);
+                    } else if (request.kind == Load.PREVIOUS) {
+                        pages.prepend(detail);
+                        postAdapter.notifyDataSetChanged();
+                        selectPost(0, getString(R.string.topic_page, detail.pageNumber));
                     } else {
-                        if (!request.last && request.floor == 0) {
+                        if (request.kind == Load.REFRESH) {
                             imageGeneration++;
                             imageCache.evictAll();
+                            imageCache.bodyFailures.evictAll();
                         }
                         renderTopic(detail);
-                        if (request.last) {
-                            selectPost(posts.size() - 1, "已跳到最后一楼。");
+                        if (request.kind == Load.LAST) {
+                            selectPost(pages.size() - 1, "已跳到最后一楼。");
                         } else if (request.floor > 0) {
-                            int position = positionForFloor(request.floor);
+                            int position = pages.positionForFloor(request.floor);
                             if (position >= 0) {
                                 selectPost(position, "已跳到第 " + request.floor + " 楼。");
                             }
@@ -386,27 +389,27 @@ public final class TopicActivity extends Activity {
             } catch (Exception error) {
                 mainHandler.post(() -> {
                     if (destroyed || generation != requestGeneration) { return; }
-                    isLoadingPage = false;
-                    pageFailed = !(error instanceof TopicNavigation.DestinationUnavailable);
-                    if (!pageFailed) { retryRequest = null; }
-                    retryButton.setEnabled(true);
-                    retryButton.setText(pageFailed ? "重试" : "刷新");
-                    updateLoadMoreButton();
-                    String message = error instanceof IOException && error.getMessage() != null
-                            ? error.getMessage() : "请重试或打开原站。";
-                    statusView.setText(pageFailed ? "加载失败：" + message : message);
+                    pageLoadFailed(error);
                 });
             }
         });
     }
 
+    private void pageLoadFailed(Exception error) {
+        isLoadingPage = false;
+        pageFailed = !(error instanceof TopicNavigation.DestinationUnavailable);
+        if (!pageFailed) { retryRequest = null; }
+        retryButton.setEnabled(true);
+        retryButton.setText(pageFailed ? "重试" : "刷新");
+        updateLoadMoreButton();
+        String message = error instanceof IOException && error.getMessage() != null
+                ? error.getMessage() : "请重试或打开原站。";
+        statusView.setText(pageFailed ? "加载失败：" + message : message);
+    }
+
     private void renderTopic(TopicDetail detail) {
         titleView.setText(detail.title);
-        posts.clear();
-        posts.addAll(detail.posts);
-        hasSiteFloorNumbers = detail.posts.stream().anyMatch(post -> post.floorNumber > 0);
-        firstLoadedPage = detail.pageNumber;
-        latestPage = detail;
+        pages.replace(detail);
         postAdapter.notifyDataSetChanged();
         updateLoadMoreButton();
         statusView.setText(getString(R.string.topic_loaded, detail.pageNumber, detail.posts.size()));
@@ -414,31 +417,63 @@ public final class TopicActivity extends Activity {
     }
 
     private void appendTopic(TopicDetail detail) {
-        if (detail.posts.isEmpty() || detail.pageNumber <= latestPage.pageNumber) {
-            latestPage = new TopicDetail(latestPage.title, latestPage.url, latestPage.posts,
-                    latestPage.pageNumber, false, detail.lastPage, latestPage.pageSize);
+        if (!pages.append(detail)) {
             updateLoadMoreButton();
             statusView.setText("没有更多可读取的回复。");
             return;
         }
-        latestPage = detail;
-        posts.addAll(detail.posts);
-        hasSiteFloorNumbers |= detail.posts.stream().anyMatch(post -> post.floorNumber > 0);
         postAdapter.notifyDataSetChanged();
         updateLoadMoreButton();
         statusView.setText(getString(R.string.topic_appended, detail.pageNumber, detail.posts.size()));
     }
 
-    private void updateLoadMoreButton() {
-        if (loadMoreButton == null) {
-            return;
+    private int visiblePage() {
+        if (pages.latest() != null && postsList.getChildCount() > 0
+                && postsList.getLastVisiblePosition() == pages.size() - 1 && !postsList.canScrollVertically(1)
+                && postsList.canScrollVertically(-1)) {
+            return pages.latest().pageNumber;
         }
-        boolean hasMore = latestPage != null && latestPage.hasMore;
-        boolean retryAppend = pageFailed && retryRequest.append;
-        jumpButton.setEnabled(!isLoadingPage && !posts.isEmpty());
-        loadMoreButton.setVisibility(hasMore ? View.VISIBLE : View.GONE);
+        return pages.pageAt(postsList.getFirstVisiblePosition());
+    }
+
+    private String originalUrl(int page) {
+        return connector.originalTopicUrl(topicUrl, page);
+    }
+
+    private void updateLoadMoreButton() {
+        if (loadMoreButton == null) { return; }
+        int current = visiblePage();
+        boolean cachedNext = pages.latest() != null && current < pages.latest().pageNumber;
+        boolean hasMore = pages.latest() != null && pages.latest().hasMore;
+        boolean retryAppend = pageFailed && retryRequest.kind == Load.NEXT;
+        boolean retryPrevious = pageFailed && retryRequest.kind == Load.PREVIOUS;
+        jumpButton.setEnabled(!isLoadingPage && pages.size() > 0);
+        previousButton.setVisibility(current > 1 ? View.VISIBLE : View.GONE);
+        previousButton.setEnabled(!isLoadingPage);
+        setButtonText(previousButton, retryPrevious && current == pages.firstPage()
+                ? R.string.topic_previous_retry : R.string.topic_previous);
+        loadMoreButton.setVisibility(cachedNext || hasMore ? View.VISIBLE : View.GONE);
         loadMoreButton.setEnabled(!isLoadingPage);
-        loadMoreButton.setText(isLoadingPage ? "正在加载更多..." : retryAppend ? "重试加载" : "加载更多");
+        setButtonText(loadMoreButton, cachedNext ? R.string.topic_next
+                : retryAppend ? R.string.topic_more_retry : R.string.topic_more);
+    }
+
+    private void setButtonText(Button button, int text) {
+        String value = getString(text);
+        if (!value.contentEquals(button.getText())) { button.setText(value); }
+    }
+
+    private void goToAdjacentPage(int direction) {
+        if (isLoadingPage || pages.latest() == null) { return; }
+        int page = visiblePage() + direction;
+        int position = pages.startOf(page);
+        if (position >= 0) {
+            selectPost(position, getString(R.string.topic_page, page));
+        } else if (direction < 0 && page >= 1) {
+            loadTopicPage(new PageRequest(Load.PREVIOUS, page));
+        } else if (direction > 0) {
+            loadNextPage();
+        }
     }
 
     private void maybeAutoLoadMore() {
@@ -448,9 +483,9 @@ public final class TopicActivity extends Activity {
     }
 
     private void loadNextPage() {
-        if (latestPage != null && latestPage.hasMore && !isLoadingPage) {
-            loadTopicPage(pageFailed && retryRequest.append ? retryRequest
-                    : new PageRequest(latestPage.pageNumber + 1, true, 0, false));
+        TopicDetail latest = pages.latest();
+        if (latest != null && latest.hasMore && !isLoadingPage && latest.pageNumber < Integer.MAX_VALUE) {
+            loadTopicPage(new PageRequest(Load.NEXT, latest.pageNumber + 1));
         }
     }
 
@@ -497,33 +532,21 @@ public final class TopicActivity extends Activity {
         dialog.show();
     }
 
-    private int floorAt(int position) {
-        int original = posts.get(position).floorNumber;
-        if (original > 0 || hasSiteFloorNumbers || firstLoadedPage != 1) { return original; }
-        return position + 1;
-    }
-
-    private int positionForFloor(int floor) {
-        for (int position = 0; position < posts.size(); position++) {
-            if (floorAt(position) == floor) { return position; }
-        }
-        return -1;
-    }
-
     private void jumpToFloor(int floor) {
-        int position = positionForFloor(floor);
+        int position = pages.positionForFloor(floor);
         if (position >= 0) {
             selectPost(position, "已跳到第 " + floor + " 楼。");
         } else {
-            loadTopicPage(new PageRequest(0, false, floor, false));
+            loadTopicPage(new PageRequest(Load.FLOOR, floor));
         }
     }
 
     private void jumpToLast() {
+        TopicDetail latestPage = pages.latest();
         if (latestPage.hasMore) {
-            loadTopicPage(new PageRequest(0, false, 0, true));
+            loadTopicPage(new PageRequest(Load.LAST, 0));
         } else {
-            selectPost(posts.size() - 1, latestPage.isConfirmedLastPage()
+            selectPost(pages.size() - 1, latestPage.isConfirmedLastPage()
                     ? "已跳到最后一楼。" : "已跳到当前已加载的最后一楼。");
         }
     }
@@ -555,7 +578,7 @@ public final class TopicActivity extends Activity {
         postsList.invalidate();
     }
 
-    private View createPostView(Post post, int floorNumber, View recycled) {
+    private View createPostView(Post post, int floorNumber, int page, View recycled) {
         LinearLayout row = recycled instanceof LinearLayout ? (LinearLayout) recycled : new LinearLayout(this);
         if (row.getTag() instanceof BindingToken) { ((BindingToken) row.getTag()).active = false; }
         bindingToken = new BindingToken();
@@ -637,7 +660,7 @@ public final class TopicActivity extends Activity {
         }
 
         for (Poll poll : post.polls) {
-            addPollView(textColumn, poll);
+            addPollView(textColumn, poll, page);
         }
 
         for (String imageUrl : post.imageUrls) {
@@ -645,11 +668,13 @@ public final class TopicActivity extends Activity {
                 continue;
             }
             ImageView postImageView = makeRemoteImageView();
+            postImageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            postImageView.setContentDescription(getString(R.string.topic_preview_image));
             FrameLayout imageFrame = new FrameLayout(this);
             imageFrame.addView(postImageView, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, dp(160)));
             ImageLoadUi imageUi = new ImageLoadUi(postImageView, imageUrl,
-                    contentImageWidth(), dp(420), true, bindingToken, false);
+                    contentImageWidth(), dp(420), true, bindingToken, false, page);
             imageFrame.addView(imageUi.container, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.CENTER));
@@ -659,8 +684,8 @@ public final class TopicActivity extends Activity {
             );
             imageParams.topMargin = dp(8);
             textColumn.addView(imageFrame, imageParams);
-            imageUi.load();
-            postImageView.setOnClickListener(v -> showImagePreview(imageUrl));
+            imageUi.bind();
+            postImageView.setOnClickListener(v -> showImagePreview(imageUi, page));
         }
 
         row.addView(textColumn, new LinearLayout.LayoutParams(
@@ -676,7 +701,7 @@ public final class TopicActivity extends Activity {
         return floorNumber + "楼";
     }
 
-    private void addPollView(LinearLayout column, Poll poll) {
+    private void addPollView(LinearLayout column, Poll poll, int page) {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(12), dp(10), dp(12), dp(10));
@@ -717,7 +742,7 @@ public final class TopicActivity extends Activity {
         Button original = makeButton("在原站查看投票");
         original.setTextColor(Color.rgb(37, 108, 90));
         original.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        original.setOnClickListener(v -> OriginalWebActivity.open(this, topicUrl, connector.name()));
+        original.setOnClickListener(v -> OriginalWebActivity.open(this, originalUrl(page), connector.name()));
         panel.addView(original, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
     }
@@ -759,7 +784,7 @@ public final class TopicActivity extends Activity {
         textColumn.addView(metaView);
     }
 
-    private void showImagePreview(String imageUrl) {
+    private void showImagePreview(ImageLoadUi source, int page) {
         if (previewDialog != null && previewDialog.isShowing()) { return; }
         ImageView imageView = makeRemoteImageView();
         imageView.setBackgroundColor(Color.BLACK);
@@ -774,9 +799,10 @@ public final class TopicActivity extends Activity {
                 Math.max(dp(240), screenHeight - dp(180))
         ));
         BindingToken previewToken = new BindingToken();
-        ImageLoadUi imageUi = new ImageLoadUi(imageView, imageUrl,
+        ImageLoadUi imageUi = new ImageLoadUi(imageView, source.imageUrl,
                 Math.max(dp(240), screenWidth - dp(48)),
-                Math.max(dp(240), screenHeight - dp(180)), false, previewToken, true);
+                Math.max(dp(240), screenHeight - dp(180)), false, previewToken, true, page);
+        imageUi.previewSource = source;
         frame.addView(imageUi.container, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
@@ -804,9 +830,10 @@ public final class TopicActivity extends Activity {
         final int height;
         final boolean resize;
         boolean loading;
+        ImageLoadUi previewSource;
 
         ImageLoadUi(ImageView imageView, String imageUrl, int width, int height,
-                boolean resize, BindingToken token, boolean dark) {
+                boolean resize, BindingToken token, boolean dark, int page) {
             this.imageView = imageView;
             this.imageUrl = imageUrl;
             this.width = width;
@@ -824,16 +851,24 @@ public final class TopicActivity extends Activity {
             Button retry = makeButton("重试");
             retry.setOnClickListener(v -> load());
             Button browser = makeButton("浏览器查看");
-            browser.setOnClickListener(v -> openTopicInBrowser());
+            browser.setOnClickListener(v -> openTopicInBrowser(originalUrl(page)));
             actions.addView(retry, new LinearLayout.LayoutParams(dp(80), dp(44)));
             actions.addView(browser, new LinearLayout.LayoutParams(dp(120), dp(44)));
             container.addView(actions);
             actions.setVisibility(View.GONE);
         }
 
+        void bind() {
+            imageView.setTag(imageUrl);
+            String previous = imageCache.bodyFailures.get(imageUrl);
+            if (previous != null) { complete(ImageResult.failed(previous)); }
+            else { load(); }
+        }
+
         void load() {
             if (loading || !active(token)) { return; }
             loading = true;
+            if (resize) { imageCache.bodyFailures.remove(imageUrl); }
             message.setText("正在加载图片...");
             container.setVisibility(View.VISIBLE);
             actions.setVisibility(View.GONE);
@@ -843,8 +878,18 @@ public final class TopicActivity extends Activity {
         void complete(ImageResult result) {
             loading = false;
             if (result.bitmap != null) {
+                imageCache.bodyFailures.remove(imageUrl);
                 container.setVisibility(View.GONE);
+                if (previewSource != null && active(previewSource.token)
+                        && previewSource.imageView.getDrawable() == null) {
+                    resizeImageView(previewSource.imageView, result.bitmap, previewSource.width, previewSource.height);
+                    previewSource.imageView.setImageBitmap(result.bitmap);
+                    previewSource.container.setVisibility(View.GONE);
+                }
             } else {
+                // A slower failing thumbnail request must not overwrite a successful preview.
+                if (imageView.getDrawable() != null) { return; }
+                if (resize) { imageCache.bodyFailures.put(imageUrl, result.failure); }
                 message.setText(result.failure);
                 actions.setVisibility(View.VISIBLE);
                 container.setVisibility(View.VISIBLE);
@@ -852,10 +897,10 @@ public final class TopicActivity extends Activity {
         }
     }
 
-    private void openTopicInBrowser() {
-        if (!isHttpUrl(topicUrl)) { return; }
+    private void openTopicInBrowser(String url) {
+        if (!isHttpUrl(url)) { return; }
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(topicUrl))
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     .addCategory(Intent.CATEGORY_BROWSABLE));
         } catch (ActivityNotFoundException error) {
             Toast.makeText(this, "没有可用的浏览器", Toast.LENGTH_SHORT).show();

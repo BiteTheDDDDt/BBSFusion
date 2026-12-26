@@ -29,8 +29,17 @@
     <string name="group_saved">%1$s 已保存 %2$d 个板块。</string>
     <string name="catalog_loaded">目录已刷新，共 %1$d 个可见板块。</string>
     <string name="catalog_partial">目录已部分刷新，共 %1$d 个可见板块。%2$s</string>
+    <string name="catalog_failed">未获取到新目录，已保留原有板块。%1$s</string>
+    <string name="catalog_empty">%1$s 未返回板块。</string>
     <string name="topic_loaded">第 %1$d 页，已加载 %2$d 段内容。</string>
     <string name="topic_appended">已加载到第 %1$d 页，新增 %2$d 段内容。</string>
+    <string name="topic_page">已跳到第 %1$d 页。</string>
+    <string name="topic_previous">上一页</string>
+    <string name="topic_preview_image">查看正文大图</string>
+    <string name="topic_previous_retry">重试上一页</string>
+    <string name="topic_next">下一页</string>
+    <string name="topic_more">加载更多</string>
+    <string name="topic_more_retry">重试加载</string>
     <string name="s1_image_failure_hint">S1 %1$s，可在浏览器打开。</string>
     <string name="update_entry">版本更新</string>
     <string name="update_installed">当前版本 %1$s</string>

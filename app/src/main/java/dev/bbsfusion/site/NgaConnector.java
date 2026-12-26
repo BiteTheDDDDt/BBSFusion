@@ -73,7 +73,7 @@ public final class NgaConnector implements ForumConnector {
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
     private static final Pattern BBCODE_SIMPLE_TAG = Pattern.compile(
-            "\\[/?(?:b|i|u|del|color|size|align|font|h|collapse)[^\\]]*]",
+            "\\[/?(?:b|i|u|del|color|size|align|font|h|collapse)(?:=[^\\]]*)?]",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern REPLY_TO_HEADER = Pattern.compile(
@@ -245,7 +245,7 @@ public final class NgaConnector implements ForumConnector {
     }
 
     private TopicDetail fetchTopicFromApi(String url, int page) throws IOException {
-        String tid = tidFromUrl(url);
+        String tid = ForumHtmlParsers.ngaThreadId(url);
         if (tid.isEmpty()) {
             throw new IOException("NGA 帖子链接缺少 tid。");
         }
@@ -491,13 +491,12 @@ public final class NgaConnector implements ForumConnector {
     }
 
     static String pagedBoardUrl(String url, int page) {
-        if (page <= 1 || url == null || url.isEmpty()) {
-            return url;
-        }
-        if (url.contains("page=")) {
-            return url.replaceFirst("([?&]page=)\\d+", "$1" + page);
-        }
-        return url + (url.contains("?") ? "&" : "?") + "page=" + page;
+        return pagedTopicUrl(url, page);
+    }
+
+    @Override
+    public String originalTopicUrl(String url, int page) {
+        return pagedTopicUrl(url, page);
     }
 
     static String pagedTopicUrl(String url, int page) {
@@ -513,19 +512,6 @@ public final class NgaConnector implements ForumConnector {
             return base.replaceFirst("([?&]page=)\\d+", "$1" + pageNumber);
         }
         return base + (base.contains("?") ? "&" : "?") + "page=" + pageNumber;
-    }
-
-    private static String tidFromUrl(String url) {
-        int index = url.indexOf("tid=");
-        if (index < 0) {
-            return "";
-        }
-        int start = index + 4;
-        int end = start;
-        while (end < url.length() && Character.isDigit(url.charAt(end))) {
-            end++;
-        }
-        return end > start ? url.substring(start, end) : "";
     }
 
     static String authorFromPostJson(JSONObject item, JSONObject root) {
@@ -1351,6 +1337,8 @@ public final class NgaConnector implements ForumConnector {
         value = replaceMatchWithGroup(value, BBCODE_UID, 1);
         value = normalizeApiLineBreaks(value);
         value = BBCODE_SIMPLE_TAG.matcher(value).replaceAll(" ");
+        // Strip real tags before entity decoding so escaped code and comparisons survive.
+        value = value.replaceAll("</?[A-Za-z][A-Za-z0-9:-]*(?:\\s[^<>]*)?/?>", " ");
         value = Parser.unescapeEntities(value, false);
         value = normalizeApiLineBreaks(value);
         value = LEADING_REPLY_QUOTE_BLOCK.matcher(value).replaceAll("\n");
@@ -1359,8 +1347,7 @@ public final class NgaConnector implements ForumConnector {
         return value.replace('\u00a0', ' ')
                 .replace("[/url]", " ")
                 .replace("[url]", " ")
-                .replaceAll("<[^>]+>", " ")
-                .replaceAll("(?m)(^|\\s)>\\s+", "$1")
+                .replaceAll("(?m)^[ \\t]*>[ \\t]+", "")
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')
                 .replaceAll("[ \\t\\x0B\\f]+", " ")

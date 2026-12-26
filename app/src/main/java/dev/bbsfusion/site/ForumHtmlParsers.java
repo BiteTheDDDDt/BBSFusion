@@ -31,10 +31,12 @@ import java.util.regex.Pattern;
 
 public final class ForumHtmlParsers {
     private static final ZoneId FORUM_ZONE = ZoneId.of("Asia/Shanghai");
-    private static final Pattern S1_THREAD_ID = Pattern.compile("(?:tid=|thread-)(\\d+)");
-    private static final Pattern NGA_THREAD_ID = Pattern.compile("tid=(\\d+)");
+    private static final Pattern S1_THREAD_ID = Pattern.compile("(?:[?&]tid=|thread-)(\\d+)");
+    private static final Pattern NGA_THREAD_ID = Pattern.compile("[?&]tid=(\\d+)(?=&|$)");
+    private static final Pattern NGA_READ_PATH = Pattern.compile("(?:^|/)read\\.php[?&]", Pattern.CASE_INSENSITIVE);
     private static final Pattern S1_BOARD_ID = Pattern.compile("(?:fid=|forum-)(-?\\d+)");
-    private static final Pattern NGA_BOARD_ID = Pattern.compile("(fid|stid)=(-?\\d+)");
+    private static final Pattern NGA_BOARD_ID = Pattern.compile("[?&](fid|stid)=(-?\\d+)(?=&|$)");
+    private static final String TOPIC_PAGER = ".pg, .pages, .pagination, .pager, .pagebar, .pgbox";
     private static final Pattern FULL_TIME = Pattern.compile(
             "(20\\d{2})[-/](\\d{1,2})[-/](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?"
     );
@@ -183,12 +185,6 @@ public final class ForumHtmlParsers {
     public static TopicDetail extractTopic(Document document, String url, int pageNumber) {
         String title = extractTitle(document);
         List<Post> posts = extractPosts(document);
-        if (posts.isEmpty()) {
-            String body = cleanMultiline(document.body() == null ? "" : postTextWithLineBreaks(document.body()));
-            if (!body.isEmpty()) {
-                posts.add(new Post("页面正文", body));
-            }
-        }
         int actualPage = actualTopicPage(document, pageNumber);
         int lastPage = lastTopicPage(document, url, actualPage);
         boolean hasMore = lastPage > 0 ? actualPage < lastPage : hasNextPage(document, url, actualPage);
@@ -213,7 +209,7 @@ public final class ForumHtmlParsers {
             }
 
             String absoluteUrl = absoluteUrl(anchor, href, baseUrl);
-            String boardId = boardId(siteId, href + " " + absoluteUrl);
+            String boardId = boardId(siteId, absoluteUrl);
             if (boardId.isEmpty() || !seen.add(siteId + ":" + boardId)) {
                 continue;
             }
@@ -286,6 +282,11 @@ public final class ForumHtmlParsers {
             }
         }
 
+        // A page containing just a thread title and pager is an empty response,
+        // not a readable reply that can confirm the end of the thread.
+        if (document.selectFirst(TOPIC_PAGER) != null) {
+            return posts;
+        }
         Set<String> seenFallbackText = new HashSet<>();
         for (Element paragraph : document.select("article, p, div")) {
             String text = clean(paragraph.text());
@@ -298,6 +299,12 @@ public final class ForumHtmlParsers {
             }
         }
 
+        if (posts.isEmpty() && document.body() != null) {
+            String body = cleanMultiline(postTextWithLineBreaks(document.body()));
+            if (!body.isEmpty()) {
+                posts.add(new Post("页面正文", body));
+            }
+        }
         return posts;
     }
 
@@ -446,18 +453,7 @@ public final class ForumHtmlParsers {
                 "[class*=avatar] img[src]",
                 "img[src*=avatar]"
         });
-        if (image == null) {
-            return "";
-        }
-
-        String url = absoluteUrl(image, "src");
-        if (url.isEmpty()) {
-            url = absoluteUrl(image, "data-src");
-        }
-        if (url.isEmpty()) {
-            url = absoluteUrl(image, "data-original");
-        }
-        return url;
+        return image == null ? "" : firstImageUrl(image);
     }
 
     private static String extractPostMeta(Element container) {
@@ -602,24 +598,31 @@ public final class ForumHtmlParsers {
     private static String firstImageUrl(Element image) {
         String[] attributes = {"zoomfile", "file", "data-original", "data-src", "src"};
         for (String attribute : attributes) {
+            // jsoup resolves an explicitly empty attribute to the thread URL.
+            if (image.attr(attribute).trim().isEmpty()) {
+                continue;
+            }
             String url = absoluteUrl(image, attribute);
-            if (!url.isEmpty()) {
+            if (!url.isEmpty() && !isImagePlaceholder(url.toLowerCase(Locale.ROOT))) {
                 return url;
             }
         }
         return "";
     }
 
+    private static boolean isImagePlaceholder(String value) {
+        return value.startsWith("data:")
+                || value.contains("common/none.gif")
+                || value.contains("common/back.gif");
+    }
+
     private static boolean isDecorativeImage(String url) {
         String value = url.toLowerCase(Locale.ROOT);
-        return value.startsWith("data:")
-                || value.contains("/static/image/smiley/")
+        return value.contains("/static/image/smiley/")
                 || value.contains("/image/smiley/")
                 || value.contains("/smiley/")
                 || value.contains("/avatar/")
-                || value.contains("_avatar_")
-                || value.contains("common/none.gif")
-                || value.contains("common/back.gif");
+                || value.contains("_avatar_");
     }
 
     private static boolean isInlineEmoticon(Element image) {
@@ -761,7 +764,7 @@ public final class ForumHtmlParsers {
     private static int lastTopicPage(Document document, String topicUrl, int actualPage) {
         int last = 0;
         Pattern count = Pattern.compile("(?:共\\s*|/\\s*)(\\d+)\\s*页");
-        for (Element pager : document.select(".pg, .pages, .pagination, .pager, .pagebar, .pgbox")) {
+        for (Element pager : document.select(TOPIC_PAGER)) {
             for (Element label : pager.select("span[title], label > span")) {
                 Matcher total = count.matcher(label.attr("title") + " " + label.text());
                 if (total.find()) {
@@ -848,25 +851,30 @@ public final class ForumHtmlParsers {
                     || href.contains("tid=");
         }
         if ("nga".equals(siteId)) {
-            return href.contains("read.php?tid=")
-                    || href.contains("read.php&tid=")
-                    || href.contains("/read.php")
-                    && href.contains("tid=");
+            return NGA_READ_PATH.matcher(absoluteUrl).find() && !ngaThreadId(absoluteUrl).isEmpty();
         }
         return false;
     }
 
     private static String topicKey(String siteId, String absoluteUrl) {
-        Pattern pattern = "s1".equals(siteId) ? S1_THREAD_ID : NGA_THREAD_ID;
-        Matcher matcher = pattern.matcher(absoluteUrl);
+        if ("nga".equals(siteId)) { return siteId + ":" + ngaThreadId(absoluteUrl); }
+        Matcher matcher = S1_THREAD_ID.matcher(absoluteUrl);
         if (matcher.find()) {
             return siteId + ":" + matcher.group(1);
         }
         return siteId + ":" + absoluteUrl;
     }
 
+    static String ngaThreadId(String url) {
+        if (url == null) { return ""; }
+        int fragment = url.indexOf('#');
+        Matcher matcher = NGA_THREAD_ID.matcher(fragment < 0 ? url : url.substring(0, fragment));
+        return matcher.find() ? matcher.group(1) : "";
+    }
+
     private static String boardId(String siteId, String href) {
-        String value = href.toLowerCase(Locale.ROOT);
+        int fragment = href.indexOf('#');
+        String value = (fragment < 0 ? href : href.substring(0, fragment)).toLowerCase(Locale.ROOT);
         Matcher matcher;
         if ("s1".equals(siteId)) {
             if (value.contains("mod=viewthread") || value.contains("thread-")) {
@@ -874,7 +882,7 @@ public final class ForumHtmlParsers {
             }
             matcher = S1_BOARD_ID.matcher(value);
         } else if ("nga".equals(siteId)) {
-            if (value.contains("tid=") || !value.contains("thread.php")) {
+            if (!ngaThreadId(value).isEmpty() || !value.contains("thread.php")) {
                 return "";
             }
             matcher = NGA_BOARD_ID.matcher(value);

@@ -1,5 +1,6 @@
 package dev.bbsfusion.site;
 
+import dev.bbsfusion.core.BoardDefinition;
 import dev.bbsfusion.core.Post;
 import dev.bbsfusion.core.TopicDetail;
 import dev.bbsfusion.core.TopicSummary;
@@ -19,6 +20,42 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class ForumHtmlParsersTest {
+    @Test
+    public void discuzPlaceholdersDoNotHideLaterImageAttributes() {
+        String html = "<div class='plc' id='pid1'><div class='avatar'>"
+                + "<img src='' data-src='avatar.jpg'></div><div class='message'>"
+                + "<img zoomfile='' file='static/image/common/none.gif' data-src='uploads/a.jpg'>"
+                + "<img zoomfile='data:image/gif;base64,AA' file='uploads/b.jpg'>"
+                + "<img src='static/image/common/none.gif'></div></div>";
+        TopicDetail detail = ForumHtmlParsers.extractTopic(
+                Jsoup.parse(html, "https://stage1st.com/2b/thread-1-1-1.html"),
+                "https://stage1st.com/2b/thread-1-1-1.html");
+        assertEquals("https://stage1st.com/2b/avatar.jpg", detail.posts.get(0).avatarUrl);
+        assertEquals(List.of("https://stage1st.com/2b/uploads/a.jpg",
+                "https://stage1st.com/2b/uploads/b.jpg"), detail.posts.get(0).imageUrls);
+    }
+
+    @Test
+    public void ngaSubforumAndTopicIdsAreDistinctQueryParameters() {
+        String base = "https://bbs.nga.cn/";
+        Document html = Jsoup.parse("<a href='thread.php?stid=75'>游戏子版</a>"
+                + "<a href='thread.php?fid=-7'>综合讨论</a>"
+                + "<a href='thread.php?fid=2&amp;tid=3'>帖子详情</a>"
+                + "<a href='read.php?stid=75'>不是主题</a>"
+                + "<a href='read.php?stid=75&amp;tid=123'>游戏主题甲</a>"
+                + "<a href='read.php?stid=75&amp;tid=456'>游戏主题乙</a>", base);
+        List<BoardDefinition> boards = ForumHtmlParsers.extractBoards(html, "nga", base, "NGA");
+        assertEquals(2, boards.size());
+        assertEquals("stid:75", boards.get(0).boardId);
+        assertEquals("-7", boards.get(1).boardId);
+        List<TopicSummary> topics = ForumHtmlParsers.extractTopics(html, "nga", base, "NGA");
+        assertEquals(2, topics.size());
+        assertEquals("游戏主题甲", topics.get(0).title);
+        assertEquals("游戏主题乙", topics.get(1).title);
+        assertEquals("123", ForumHtmlParsers.ngaThreadId(topics.get(0).url));
+        assertEquals("", ForumHtmlParsers.ngaThreadId("read.php?stid=75#&tid=123"));
+    }
+
     @Test
     public void s1StructuredRowsKeepShortTitlesAndSortByExactTimestampWhenPresent() {
         Document document = Jsoup.parse("<table><tbody id='normalthread_123'><tr>"

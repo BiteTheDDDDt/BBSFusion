@@ -2,6 +2,8 @@ package dev.bbsfusion.core;
 
 import android.content.SharedPreferences;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.Test;
 
 import java.lang.reflect.Proxy;
@@ -33,6 +35,82 @@ public final class SubscriptionStoreTest {
         assertEquals(Arrays.asList(custom, added), SubscriptionStore.selectedBoards(existing, catalog,
                 new LinkedHashSet<>(Arrays.asList(custom.key(), added.key()))));
         assertTrue(SubscriptionStore.selectedBoards(existing, catalog, Collections.emptySet()).isEmpty());
+    }
+
+    @Test
+    public void aBrokenGroupOrBoardDoesNotResetOtherSubscriptions() throws Exception {
+        SharedPreferences prefs = inMemoryPreferences();
+        BoardDefinition board = BoardCatalog.defaultS1GroupBoards().get(1);
+        JSONObject custom = group("reading").toJson();
+        custom.put("boards", new JSONArray().put(board.toJson()).put(new JSONObject().put("siteId", "s1"))
+                .put(BoardCatalog.defaultNgaGroupBoards().get(0).toJson()));
+        JSONArray raw = new JSONArray().put(custom).put(new JSONObject().put("name", "bad"))
+                .put(group("empty").toJson());
+        prefs.edit().putString("groups_v1", raw.toString()).putInt("groups_schema_version", 1)
+                .putString("selected_group_id", "reading").putString("default_group_id", "empty").apply();
+
+        List<SubscriptionGroup> restored = SubscriptionStore.loadGroups(prefs);
+
+        assertEquals(2, restored.size());
+        assertEquals("reading", restored.get(0).id);
+        assertEquals(2, restored.get(0).boards.size());
+        assertEquals(board.key(), restored.get(0).boards.get(0).key());
+        assertEquals("nga:-7", restored.get(0).boards.get(1).key());
+        assertEquals("empty", restored.get(1).id);
+        assertTrue(restored.get(1).boards.isEmpty());
+        assertEquals("reading", prefs.getString("selected_group_id", ""));
+        assertEquals("empty", SubscriptionStore.defaultGroupId(prefs));
+        assertEquals(raw.toString(), prefs.getString("groups_v1", ""));
+    }
+
+    @Test
+    public void partialLegacyReadCannotMistakeACustomGroupForADefault() throws Exception {
+        SharedPreferences prefs = inMemoryPreferences();
+        JSONObject old = new SubscriptionGroup("default", "综合", BoardCatalog.defaultGroupBoards()).toJson();
+        old.getJSONArray("boards").put(new JSONObject().put("siteId", "v2ex"));
+        String raw = new JSONArray().put(old).toString();
+        prefs.edit().putString("groups_v1", raw).putString("selected_group_id", "default").apply();
+
+        List<SubscriptionGroup> restored = SubscriptionStore.loadGroups(prefs);
+
+        assertEquals(1, restored.size());
+        assertEquals("default", restored.get(0).id);
+        assertEquals(2, restored.get(0).boards.size());
+        assertEquals(raw, prefs.getString("groups_v1", ""));
+    }
+
+    @Test
+    public void unreadableGroupsFallBackWithoutPermanentlyReplacingStoredData() {
+        SharedPreferences prefs = inMemoryPreferences();
+        for (String raw : Arrays.asList("[{", "[null]")) {
+            prefs.edit().putString("groups_v1", raw).putInt("groups_schema_version", 1).apply();
+            assertEquals(4, SubscriptionStore.loadGroups(prefs).size());
+            assertEquals(raw, prefs.getString("groups_v1", ""));
+        }
+    }
+
+    @Test
+    public void directoryReadsPastInvalidEntries() throws Exception {
+        SharedPreferences prefs = inMemoryPreferences();
+        BoardDefinition added = new BoardDefinition("s1", "9001", "其他", "custom:other", "custom:ref", "其他");
+        JSONArray raw = new JSONArray().put("bad").put(new JSONObject()).put(added.toJson());
+        prefs.edit().putString("board_catalog_v1", raw.toString()).apply();
+
+        List<BoardDefinition> restored = SubscriptionStore.loadBoardCatalog(prefs);
+
+        assertEquals(1, BoardCatalog.filter(restored, "s1", "9001").size());
+        assertEquals(raw.toString(), prefs.getString("board_catalog_v1", ""));
+    }
+
+    @Test
+    public void readingUnchangedGroupsDoesNotWritePreferencesAgain() {
+        int[] writes = {0};
+        SharedPreferences prefs = inMemoryPreferences(writes);
+        SubscriptionStore.loadGroups(prefs);
+        int initialized = writes[0];
+        SubscriptionStore.loadGroups(prefs);
+        SubscriptionStore.loadGroups(prefs);
+        assertEquals(initialized, writes[0]);
     }
 
     @Test
@@ -327,6 +405,10 @@ public final class SubscriptionStoreTest {
     }
 
     private static SharedPreferences inMemoryPreferences() {
+        return inMemoryPreferences(new int[1]);
+    }
+
+    private static SharedPreferences inMemoryPreferences(int[] writes) {
         Map<String, Object> values = new HashMap<>();
         SharedPreferences.Editor editor = (SharedPreferences.Editor) Proxy.newProxyInstance(
                 SharedPreferences.Editor.class.getClassLoader(), new Class<?>[]{SharedPreferences.Editor.class},
@@ -337,6 +419,7 @@ public final class SubscriptionStoreTest {
                             values.put((String) args[0], args[1]);
                             return proxy;
                         case "apply":
+                            writes[0]++;
                             return null;
                         default:
                             throw new UnsupportedOperationException(method.getName());

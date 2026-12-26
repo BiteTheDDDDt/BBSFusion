@@ -80,7 +80,7 @@ public final class SubscriptionActivity extends Activity {
         setContentView(createContentView());
         renderGroupSpinner();
         renderGroupEditor();
-        if (savedInstanceState != null) {
+        if (savedInstanceState != null && selectedGroup().id.equals(savedInstanceState.getString("editing_group_id"))) {
             groupName.setText(savedInstanceState.getString("draft_name", selectedGroup().name));
             ArrayList<String> savedKeys = savedInstanceState.getStringArrayList("draft_board_keys");
             if (savedKeys != null) {
@@ -460,10 +460,15 @@ public final class SubscriptionActivity extends Activity {
             SubscriptionStore.setDefaultGroupId(this, oldGroup.id);
         }
         if (refreshSpinner) {
+            // Keep the editor consistent with a trimmed name or an empty-name fallback.
+            if (!name.contentEquals(groupName.getText())) {
+                groupName.setText(name);
+                groupName.setSelection(name.length());
+            }
             renderGroupSpinner();
+            status.setText(getString(makeCurrent ? R.string.group_saved_default : R.string.group_saved,
+                    name, selectedBoards.size()));
         }
-        status.setText(getString(makeCurrent ? R.string.group_saved_default : R.string.group_saved,
-                name, selectedBoards.size()));
     }
 
     private void refreshCatalog() {
@@ -479,7 +484,12 @@ public final class SubscriptionActivity extends Activity {
                     return;
                 }
                 try {
-                    fetched.addAll(connector.fetchAvailableBoards());
+                    List<BoardDefinition> boards = connector.fetchAvailableBoards();
+                    if (boards.isEmpty()) {
+                        failures.add(getString(R.string.catalog_empty, connector.name()));
+                    } else {
+                        fetched.addAll(boards);
+                    }
                 } catch (Exception error) {
                     failures.add(connector.name() + "：" + concise(error.getMessage()));
                 }
@@ -490,6 +500,10 @@ public final class SubscriptionActivity extends Activity {
                     return;
                 }
                 refreshCatalogButton.setEnabled(true);
+                if (fetched.isEmpty()) {
+                    status.setText(getString(R.string.catalog_failed, failures.isEmpty() ? "" : failures.get(0)));
+                    return;
+                }
                 mergeVisibleBoards(fetched, true);
                 SubscriptionStore.saveBoardCatalog(this, visibleBoards);
                 renderBoardChecks();

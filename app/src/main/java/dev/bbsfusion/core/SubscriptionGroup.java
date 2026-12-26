@@ -35,12 +35,7 @@ public final class SubscriptionGroup {
         String id = json.getString("id");
         String name = json.getString("name");
         JSONArray boardArray = json.optJSONArray("boards");
-        List<BoardDefinition> boards = new ArrayList<>();
-        if (boardArray != null) {
-            for (int i = 0; i < boardArray.length(); i++) {
-                boards.add(BoardDefinition.fromJson(boardArray.getJSONObject(i)));
-            }
-        }
+        List<BoardDefinition> boards = boardArray == null ? new ArrayList<>() : BoardDefinition.readBoards(boardArray);
         return new SubscriptionGroup(id, name, boards);
     }
 }

@@ -118,6 +118,13 @@ public final class TopicBodyImageTest extends InstrumentationTestCase {
             SystemClock.sleep(400);
             assertEquals("A failed image must wait for an explicit retry", 1,
                     server.imageRequests(FIRST_IMAGE));
+            selectPost(18);
+            assertImageDrawn(server.url("/body-18.png"));
+            selectPost(0);
+            await("Recycling must retain the error until retry", 3000, () ->
+                    onMain(() -> isVisible(findText(list, "图片请求失败（HTTP 403）"))));
+            assertEquals("Scrolling must not silently retry failed images", 1,
+                    server.imageRequests(FIRST_IMAGE));
             captureScreenshot("body-image-http403.png");
             onMain(() -> {
                 findText(list, "重试").performClick();
@@ -141,6 +148,28 @@ public final class TopicBodyImageTest extends InstrumentationTestCase {
             openPreviewAndAwaitBitmap(imageUrl, true);
             assertEquals("An already decoded original needs no second download", 1,
                     server.imageRequests(FIRST_IMAGE));
+        }
+    }
+
+    public void testPreviewRetryUpdatesTheFailedImageInTheThread() throws Exception {
+        if (Build.VERSION.SDK_INT < 29) { return; }
+        try (FixtureServer server = new FixtureServer(true)) {
+            openTopic(server);
+            String url = server.url(FIRST_IMAGE);
+            await("Expected first request to fail", 10000,
+                    () -> onMain(() -> isVisible(findText(list, "图片请求失败（HTTP 403）"))));
+            openPreviewAndAwaitBitmap(url, true);
+            onMain(() -> {
+                for (View window : WindowInspector.getGlobalWindowViews()) {
+                    TextView close = findText(window, "关闭");
+                    if (close != null) { close.performClick(); break; }
+                }
+                return null;
+            });
+            await("Successful preview should repair the inline image", 3000,
+                    () -> onMain(() -> hasBitmap(findImage(url), true)
+                            && !isVisible(findText(list, "图片请求失败（HTTP 403）"))));
+            assertEquals(2, server.imageRequests(FIRST_IMAGE));
         }
     }
 

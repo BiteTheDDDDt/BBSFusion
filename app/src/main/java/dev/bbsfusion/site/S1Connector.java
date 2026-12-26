@@ -96,6 +96,11 @@ public final class S1Connector implements ForumConnector {
         return ForumHtmlParsers.extractTopic(document, pageUrl, page);
     }
 
+    @Override
+    public String originalTopicUrl(String url, int page) {
+        return pagedTopicUrl(url, page);
+    }
+
     static String pagedTopicUrl(String url, int page) {
         return pagedUrl(url, page, THREAD_PAGE_URL);
     }

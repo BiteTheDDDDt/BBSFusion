@@ -19,6 +19,23 @@ public final class FeedCachePolicyTest {
         assertNotEquals(FeedCachePolicy.key(original), FeedCachePolicy.key(newUrl));
     }
 
+    @Test public void oneFailingBoardCannotBlockPaginationOfOtherBoards() {
+        assertEquals(240, FeedCachePolicy.nextTarget(120, 120, true, 120, 480));
+        assertEquals(240, FeedCachePolicy.nextTarget(240, 150, true, 120, 480));
+        assertEquals(360, FeedCachePolicy.nextTarget(240, 150, false, 120, 480));
+        assertEquals(480, FeedCachePolicy.nextTarget(480, 480, true, 120, 480));
+    }
+
+    @Test public void keepsScrolledTopicWhenEarlierRowsAreInsertedOrRemoved() {
+        TopicSummary a = new TopicSummary("s1", "a", "https://stage1st.com/2b/thread-11-1-1.html", "");
+        TopicSummary b = new TopicSummary("s1", "b", "https://stage1st.com/2b/thread-12-1-1.html", "");
+        TopicSummary newerB = new TopicSummary("s1", "b2", "https://stage1st.com/2b/forum.php?mod=viewthread&tid=12", "");
+        TopicSummary c = new TopicSummary("nga", "c", "https://bbs.nga.cn/read.php?tid=12", "");
+        assertEquals(2, FeedCachePolicy.positionAfterMerge(Arrays.asList(a, b), 1, Arrays.asList(c, a, newerB)));
+        assertEquals(0, FeedCachePolicy.positionAfterMerge(Arrays.asList(a, b), 1, Arrays.asList(newerB, c)));
+        assertEquals(0, FeedCachePolicy.positionAfterMerge(Arrays.asList(a, b), 1, Collections.singletonList(a)));
+    }
+
     @Test public void renamingOrReorderingDoesNotDiscardUnchangedFeed() {
         BoardDefinition a = board("a", "https://example.test/a");
         BoardDefinition b = board("b", "https://example.test/b");
@@ -58,5 +75,34 @@ public final class FeedCachePolicyTest {
                 forum + "mod=viewthread#&tid=123")) {
             assertNotEquals(key, FeedCachePolicy.topicKey(new TopicSummary("s1", "", other, "")));
         }
+    }
+
+    @Test public void partialRefreshMergesOfficialLinksWithDifferentSlugsPagesAndReplyFragments() {
+        String[][] links = {
+                {"v2ex", "https://www.v2ex.com/t/123#reply2", "https://v2ex.com/t/123?p=1#reply5"},
+                {"linuxdo", "https://linux.do/t/topic/123", "https://linux.do/t/new-name/123/2"},
+                {"linuxdo", "https://linux.do/t/123", "https://linux.do/t/topic/123?u=user"},
+                {"nga", "https://bbs.nga.cn/read.php?tid=123", "https://bbs.nga.cn/read.php?fid=4&tid=123&page=2"}
+        };
+        for (String[] row : links) {
+            TopicSummary old = new TopicSummary(row[0], "old", row[1], "", 100);
+            TopicSummary latest = new TopicSummary(row[0], "latest", row[2], "", 200);
+            assertEquals(row[0], Collections.singletonList(latest),
+                    FeedCachePolicy.updated(Collections.singletonList(old), Collections.singletonList(latest), true));
+            assertNotEquals(FeedCachePolicy.topicKey(old), FeedCachePolicy.topicKey(
+                    new TopicSummary(row[0], "", row[2].replace("123", "124"), "")));
+            assertNotEquals(FeedCachePolicy.topicKey(old), FeedCachePolicy.topicKey(
+                    new TopicSummary(row[0], "", row[2].replace("https://", "https://example.test/"), "")));
+        }
+    }
+
+    @Test public void ignoresTopicIdsInUnrelatedParametersAndPaths() {
+        String url = "https://bbs.nga.cn/read.php?";
+        String key = FeedCachePolicy.topicKey(new TopicSummary("nga", "", url + "tid=123", ""));
+        for (String query : Arrays.asList("stid=123", "fid=12#&tid=123", "tid=123&tid=321")) {
+            assertNotEquals(key, FeedCachePolicy.topicKey(new TopicSummary("nga", "", url + query, "")));
+        }
+        assertNotEquals(FeedCachePolicy.topicKey(new TopicSummary("linuxdo", "", "https://linux.do/t/123", "")),
+                FeedCachePolicy.topicKey(new TopicSummary("linuxdo", "", "https://linux.do/t/456/123", "")));
     }
 }

@@ -2,6 +2,7 @@ package dev.bbsfusion.core;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -43,6 +44,7 @@ public final class TimelineFeedAggregator {
     /** Retains page cursors and fetched topics until the user explicitly refreshes the group. */
     public static final class Session {
         private final List<SourceState> sources = new ArrayList<>();
+        private final Set<String> displayedKeys = new HashSet<>();
 
         private Session(List<BoardDefinition> boards) {
             if (boards == null) {
@@ -73,14 +75,23 @@ public final class TimelineFeedAggregator {
                 }
             }
 
+            long watermark;
+            Map<String, TopicSummary> merged;
             while (true) {
-                long watermark = watermarkMillis(sources);
-                List<TopicSummary> visible = visibleTopics(sources, watermark);
-                if (timedCount(visible) >= targetTopicCount) {
+                watermark = watermarkMillis(sources);
+                // Merge first so an untimed copy cannot slip past a known date's cutoff.
+                merged = mergeTopics(sources);
+                int timed = 0;
+                int untimed = 0;
+                for (TopicSummary topic : merged.values()) {
+                    if (topic.sortTimeMillis <= 0L) { untimed++; }
+                    else if (topic.sortTimeMillis >= watermark) { timed++; }
+                }
+                if (timed >= targetTopicCount) {
                     break;
                 }
                 SourceState source = sourceBlockingWatermark(sources, watermark);
-                if (source == null && visible.size() < targetTopicCount) {
+                if (source == null && timed + untimed < targetTopicCount) {
                     source = untimedSource(sources);
                 }
                 if (source == null) {
@@ -89,13 +100,24 @@ public final class TimelineFeedAggregator {
                 source.loadNext(fetcher, failures, verificationSites);
             }
 
-            long watermark = watermarkMillis(sources);
-            List<TopicSummary> ordered = FeedOrdering.order(visibleTopics(sources, watermark));
+            // Recovery can raise the watermark until a busy board catches up. Keep
+            // previously shown rows without counting them toward the next page target.
+            List<TopicSummary> visible = new ArrayList<>();
+            for (Map.Entry<String, TopicSummary> entry : merged.entrySet()) {
+                TopicSummary topic = entry.getValue();
+                if (topic.sortTimeMillis <= 0L || topic.sortTimeMillis >= watermark
+                        || displayedKeys.contains(entry.getKey())) {
+                    visible.add(topic);
+                }
+            }
+            List<TopicSummary> ordered = FeedOrdering.order(visible);
             int visibleLimit = Math.max(0, maxVisibleTopicCount);
             if (ordered.size() > visibleLimit) {
                 ordered = new ArrayList<>(ordered.subList(0, visibleLimit));
             }
-            boolean hasMore = allTopics(sources).size() > ordered.size();
+            displayedKeys.clear();
+            for (TopicSummary topic : ordered) { displayedKeys.add(FeedCachePolicy.topicKey(topic)); }
+            boolean hasMore = merged.size() > ordered.size();
             for (SourceState source : sources) {
                 // A request budget or a transient failure is not evidence that the site has ended.
                 hasMore |= !source.exhausted;
@@ -136,32 +158,14 @@ public final class TimelineFeedAggregator {
         return watermark;
     }
 
-    private static int timedCount(List<TopicSummary> topics) {
-        int count = 0;
-        for (TopicSummary topic : topics) {
-            if (topic.sortTimeMillis > 0L) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static List<TopicSummary> visibleTopics(List<SourceState> sources, long watermark) {
+    private static Map<String, TopicSummary> mergeTopics(List<SourceState> sources) {
         Map<String, TopicSummary> byKey = new LinkedHashMap<>();
         for (SourceState source : sources) {
             for (Map.Entry<String, TopicSummary> entry : source.topicsByKey.entrySet()) {
-                TopicSummary topic = entry.getValue();
-                if (topic.sortTimeMillis > 0L && topic.sortTimeMillis < watermark) {
-                    continue;
-                }
-                FeedCachePolicy.putNewest(byKey, entry.getKey(), topic);
+                FeedCachePolicy.putNewest(byKey, entry.getKey(), entry.getValue());
             }
         }
-        return new ArrayList<>(byKey.values());
-    }
-
-    private static List<TopicSummary> allTopics(List<SourceState> sources) {
-        return visibleTopics(sources, Long.MIN_VALUE);
+        return byKey;
     }
 
     private static String concise(String message) {
@@ -205,7 +209,9 @@ public final class TimelineFeedAggregator {
         int remainingRequests;
         boolean failedThisLoad;
         boolean retryPending;
-        long oldestObservedTimeMillis = Long.MAX_VALUE;
+        long oldestPageTail = Long.MAX_VALUE;
+        Set<String> previousPageKeys = Collections.emptySet();
+        boolean previousPageOverlapped;
 
         SourceState(BoardDefinition board) {
             this.board = board;
@@ -228,7 +234,7 @@ public final class TimelineFeedAggregator {
         long tailTimeMillis() {
             // A reply can update a duplicate topic on a later page. That must not move
             // an already-covered timeline boundary forward and hide visible topics.
-            return oldestObservedTimeMillis == Long.MAX_VALUE ? Long.MIN_VALUE : oldestObservedTimeMillis;
+            return oldestPageTail == Long.MAX_VALUE ? Long.MIN_VALUE : oldestPageTail;
         }
 
         void loadNext(PageFetcher fetcher, List<String> failures, Set<String> verificationSites) {
@@ -265,16 +271,26 @@ public final class TimelineFeedAggregator {
             }
 
             int previousSize = topicsByKey.size();
+            long pageTail = Long.MAX_VALUE;
+            Set<String> pageKeys = new LinkedHashSet<>();
             for (TopicSummary topic : pageTopics) {
+                String key = FeedCachePolicy.topicKey(topic);
+                pageKeys.add(key);
+                // A pinned item at the top can be much older than the next page.
+                // The last dated row is the point we actually paged down to.
                 if (topic.sortTimeMillis > 0L) {
-                    oldestObservedTimeMillis = Math.min(oldestObservedTimeMillis, topic.sortTimeMillis);
+                    pageTail = topic.sortTimeMillis;
                 }
-                FeedCachePolicy.putNewest(topicsByKey, FeedCachePolicy.topicKey(topic), topic);
+                FeedCachePolicy.putNewest(topicsByKey, key, topic);
             }
+            oldestPageTail = Math.min(oldestPageTail, pageTail);
 
-            if (topicsByKey.size() == previousSize) {
-                exhausted = true;
-            }
+            // A shifting page boundary can return a subset of already-read rows.
+            // Allow one such overlap, but stop on a repeated page or a second overlap.
+            boolean overlapped = topicsByKey.size() == previousSize;
+            exhausted = overlapped && (previousPageOverlapped || pageKeys.equals(previousPageKeys));
+            previousPageOverlapped = overlapped;
+            previousPageKeys = pageKeys;
         }
     }
 }

@@ -25,11 +25,14 @@ This project is not affiliated with, endorsed by, or sponsored by S1, NGA, V2EX,
 - Local subscription groups under "板块配置". Tap a group to load it for the first time, or use "加载帖子" or "刷新". Opening or returning to the home screen does not refresh the feed.
 - Searchable board directories with site filters and local caching.
 - Incremental group pagination, with existing topics preserved when a refresh fails.
+- If one board keeps failing, "重试加载更多" retries it and lets the other boards continue past the first batch. The list follows the same visible topic when new rows are inserted above it.
 - If S1 requests verification, tap the prompt to open the original site. Return and tap "刷新" after completing verification. Other forums in the group can still load.
 - Per-forum sign-in and local cookie management under "会话管理". After signing in through WebView, return to the list and tap "刷新".
 - Native topic detail view with usernames, avatars, and inline images.
 - Poll options and available results for supported S1 and Linux.do polls. Use "在原站查看投票" to open the poll on the forum.
 - "跳转" opens the first post (floor 1), a numbered post, or the last post when the forum provides enough information. The app distinguishes the last loaded post from a confirmed end of the thread.
+- After jumping ahead, use "上一页" to read earlier replies. "下一页" returns to an already loaded page. On S1 and NGA, "原站" opens the current page of the thread.
+- Failed body images keep their retry controls while scrolling. A successful preview restores the image in the post.
 - Reading-position restoration on rotation, page retry, and bounded image caching.
 - Original-site file selection, browser handoff, and Android 16 back navigation.
 - Local-only preferences through Android storage.

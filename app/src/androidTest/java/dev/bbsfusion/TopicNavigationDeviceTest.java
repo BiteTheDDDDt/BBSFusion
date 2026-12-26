@@ -1,5 +1,6 @@
 package dev.bbsfusion;
 
+import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
@@ -166,9 +167,76 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
             awaitText("重试加载", 5000);
             assertEquals(40, (int) onMain(() -> posts.getCount()));
             server.skipSecondPage = false;
+            server.repeatFirstPage = true;
+            pressToolbar("重试加载");
+            awaitText("重试加载", 5000);
+            assertEquals(40, (int) onMain(() -> posts.getCount()));
+            server.repeatFirstPage = false;
             pressToolbar("重试加载");
             await("Retry should recover the missing page", 5000, () -> onMain(() -> posts.getCount() == 79));
-            assertEquals(Arrays.asList(1, 2, 2), server.requests());
+            assertEquals(Arrays.asList(1, 2, 2, 2), server.requests());
+        }
+    }
+
+    public void testEarlierPageAfterEndJumpCanRetryAndKeepLaterReplies() throws Exception {
+        try (TopicServer server = new TopicServer()) {
+            openTopic(server.topicUrl());
+            awaitText("选项甲", 10000);
+            openJump();
+            tap("最后一楼");
+            awaitText("95楼", 10000);
+            server.emptyResponse = true;
+            pressToolbar("上一页");
+            awaitText("重试上一页", 5000);
+            awaitText("95楼", 5000);
+            server.emptyResponse = false;
+            pressToolbar("重试上一页");
+            awaitText("41楼", 5000);
+            assertEquals(54, (int) onMain(() -> posts.getCount()));
+            openJump();
+            tap("最后一楼");
+            awaitText("95楼", 5000);
+            pressToolbar("上一页");
+            awaitText("41楼", 5000);
+            pressToolbar("上一页");
+            awaitText("选项甲", 5000);
+            assertEquals(94, (int) onMain(() -> posts.getCount()));
+            assertFalse(visibleText("上一页"::equals));
+            pressToolbar("下一页");
+            awaitText("41楼", 5000);
+            pressToolbar("下一页");
+            awaitText("81楼", 5000);
+            assertEquals(Arrays.asList(1, 3, 2, 2, 1), server.requests());
+        }
+    }
+
+    public void testOriginalSiteOpensVisiblePageInsteadOfThreadStart() throws Exception {
+        try (TopicServer server = new TopicServer()) {
+            openTopic(server.topicUrl());
+            awaitText("选项甲", 10000);
+            pressToolbar("加载更多");
+            await("Page two should be appended", 5000, () -> onMain(() -> posts.getCount() == 79));
+            openJump();
+            enterFloor("45");
+            tap("跳转");
+            awaitText("45楼", 5000);
+            // Block browser launch so no WebView or real forum session is involved.
+            AtomicReference<String> destination = new AtomicReference<>();
+            Instrumentation.ActivityMonitor monitor = new Instrumentation.ActivityMonitor() {
+                @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                    if (intent.getComponent() == null || !OriginalWebActivity.class.getName()
+                            .equals(intent.getComponent().getClassName())) { return null; }
+                    destination.set(intent.getStringExtra("url"));
+                    return new Instrumentation.ActivityResult(0, null);
+                }
+            };
+            getInstrumentation().addMonitor(monitor);
+            try {
+                pressToolbar("原站");
+                assertEquals(server.topicUrl().replace("-1-1.html", "-2-1.html"), destination.get());
+            } finally {
+                getInstrumentation().removeMonitor(monitor);
+            }
         }
     }
 
@@ -221,13 +289,12 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
     }
 
     private void pressToolbar(String label) {
-        onMain(() -> {
+        boolean clicked = onMain(() -> {
             View button = findView(activity.getWindow().getDecorView(), view ->
                     view instanceof TextView && view.isShown() && label.contentEquals(((TextView) view).getText()));
-            assertNotNull("Missing button " + label, button);
-            assertTrue(button.isEnabled() && button.performClick());
-            return null;
+            return button != null && button.isEnabled() && button.performClick();
         });
+        assertTrue("Expected a clickable button " + label, clicked);
     }
 
     private void enterFloor(String floor) {
@@ -337,6 +404,7 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
         volatile boolean omitOpener;
         volatile boolean emptyResponse;
         volatile boolean skipSecondPage;
+        volatile boolean repeatFirstPage;
 
         TopicServer() throws IOException {
             worker.execute(() -> {
@@ -380,6 +448,7 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
         private String pageHtml(int page) {
             if (emptyResponse) { return "<html><body></body></html>"; }
             if (skipSecondPage && page == 2) { page = 3; }
+            if (repeatFirstPage && page == 2) { page = 1; }
             StringBuilder html = new StringBuilder("<html><head><title>投票测试</title></head><body>");
             for (int floor = 40 * (page - 1) + 1; floor <= Math.min(40 * page, 95); floor++) {
                 if (floor == 42 || (omitOpener && floor == 1)) { continue; }
@@ -396,6 +465,7 @@ public final class TopicNavigationDeviceTest extends InstrumentationTestCase {
                 }
                 html.append("</div></div>");
             }
+            if (repeatFirstPage) { return html.append("</body></html>").toString(); }
             html.append("<div class='pg'><strong>").append(page)
                     .append("</strong><label><span title='共 3 页'> / 3 页</span></label>");
             if (page < 3) {

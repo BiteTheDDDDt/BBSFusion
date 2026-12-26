@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Use transparent counters so the launcher can supply both theme colors. -->
+    <group
+        android:pivotX="298"
+        android:pivotY="312"
+        android:scaleX="0.75"
+        android:scaleY="0.75"
+        android:translateX="-42"
+        android:translateY="-56">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M154,112h74c70,0 121,45 121,105c0,34 -17,64 -45,81c34,18 55,51 55,89c0,60 -46,97 -122,97h-83c-23,0 -42,-19 -42,-42V154c0,-23 19,-42 42,-42z M187,174h58c30,0 53,21 53,48s-23,47 -53,47h-58c-12,0 -22,-10 -22,-22v-51c0,-12 10,-22 22,-22z M187,314h73c32,0 56,22 56,50s-24,50 -56,50h-73c-12,0 -22,-10 -22,-22v-56c0,-12 10,-22 22,-22z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M318,116h60c58,0 105,47 105,105v13c0,15 -12,27 -27,27H360c16,-57 4,-111 -42,-145z M354,306h102c15,0 27,12 27,27v12c0,56 -45,101 -101,101h-4c-14,0 -25,11 -25,25v17c0,13 -11,24 -24,24h-52c86,-36 118,-119 77,-206z" />
+    </group>
+</vector>

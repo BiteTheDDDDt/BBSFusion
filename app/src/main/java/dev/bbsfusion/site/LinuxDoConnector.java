@@ -40,7 +40,9 @@ public final class LinuxDoConnector implements ForumConnector {
     private static final String CATEGORIES_URL =
             "https://linux.do/categories.json?include_subcategories=true";
     private static final Pattern CATEGORY_ID = Pattern.compile("^c:([^:]+):(\\d+)$");
-    private static final Pattern TOPIC_ID = Pattern.compile("/t/(?:[^/]+/)?(\\d+)");
+    // Both /t/201/4 and /t/slug/201/4 link to reply 4 of topic 201.
+    private static final Pattern TOPIC_PATH = Pattern.compile(
+            "^(https://linux\\.do/t/(?:(?!\\d+/)[^/?#]+/)?(\\d+))(?:/\\d+)?(?:\\.json|\\.rss)?/?(?:[?#].*)?$");
     private static final Pattern RSS_POST_COUNT = Pattern.compile("(\\d+)\\s*个帖子");
     private static final int POSTS_PAGE_SIZE = 20;
     private static final DateTimeFormatter TIME_FORMATTER =
@@ -200,6 +202,29 @@ public final class LinuxDoConnector implements ForumConnector {
             int pageNumber
     ) throws IOException {
         JSONObject root = NetworkClient.getJsonObject(topicJsonRequestUrl(jsonUrl), topicUrl);
+        return readStreamPage(root, topicUrl, pageNumber, missingIds -> {
+            long responseId = root.optLong("id", 0L);
+            String topicId = responseId > 0 ? String.valueOf(responseId)
+                    : firstNonEmpty(topicIdFromUrl(topicUrl), topicIdFromUrl(jsonUrl));
+            String postsUrl = postsJsonUrlForTopic(topicId, missingIds);
+            if (postsUrl.isEmpty()) {
+                throw new IOException("Linux.do 帖子链接缺少 topic id。");
+            }
+            JSONObject response = NetworkClient.getJsonObject(postsUrl, topicUrl);
+            JSONObject stream = response.optJSONObject("post_stream");
+            if (stream == null || stream.optJSONArray("posts") == null) {
+                throw new IOException("Linux.do 接口未返回有效帖子数据。");
+            }
+            return stream.optJSONArray("posts");
+        });
+    }
+
+    interface MissingPostsFetcher {
+        JSONArray fetch(List<String> postIds) throws IOException;
+    }
+
+    static TopicDetail readStreamPage(JSONObject root, String topicUrl, int pageNumber,
+            MissingPostsFetcher fetcher) throws IOException {
         JSONObject initialStream = root.optJSONObject("post_stream");
         if (initialStream == null || initialStream.optJSONArray("stream") == null
                 || initialStream.optJSONArray("posts") == null) {
@@ -207,43 +232,45 @@ public final class LinuxDoConnector implements ForumConnector {
         }
         JSONArray streamIds = streamIds(root);
         int lastPage = topicPageCount(root);
-        int actualPage = lastPage > 0 ? Math.min(Math.max(1, pageNumber), lastPage) : 1;
-        if (actualPage <= 1) {
+        if (lastPage == 0) {
             return parseTopicFromJson(root, topicUrl, 1);
         }
-
+        // Discourse can preload more or fewer posts than one app page, or a window
+        // around a linked reply. Only the stream determines which IDs belong on this page.
+        int actualPage = Math.min(Math.max(1, pageNumber), lastPage);
         int start = (actualPage - 1) * POSTS_PAGE_SIZE;
-
-        List<String> postIds = new ArrayList<>();
         int end = (int) Math.min(streamIds.length(), start + (long) POSTS_PAGE_SIZE);
+        Map<Long, JSONObject> available = new HashMap<>();
+        indexPosts(initialStream.optJSONArray("posts"), available);
+        List<String> missing = new ArrayList<>();
         for (int i = start; i < end; i++) {
-            String postId = String.valueOf(streamIds.optLong(i, 0L));
-            if (!"0".equals(postId)) {
-                postIds.add(postId);
+            long id = streamIds.optLong(i, 0L);
+            if (id <= 0L) {
+                throw new IOException("Linux.do 接口未返回有效楼层编号。");
+            }
+            if (!available.containsKey(id)) { missing.add(String.valueOf(id)); }
+        }
+        if (!missing.isEmpty()) {
+            indexPosts(fetcher.fetch(missing), available);
+        }
+        JSONArray page = new JSONArray();
+        for (int i = start; i < end; i++) {
+            JSONObject item = available.get(streamIds.optLong(i));
+            if (item != null) { page.put(item); }
+        }
+        // Missing/inaccessible replies cannot establish the last readable floor.
+        boolean hasMore = actualPage < lastPage;
+        int confirmedPages = !hasMore && page.length() < end - start ? 0 : lastPage;
+        return parseTopicPage(page, topicTitle(root), topicUrl, actualPage, hasMore, confirmedPages);
+    }
+
+    private static void indexPosts(JSONArray posts, Map<Long, JSONObject> byId) {
+        for (int i = 0; i < posts.length(); i++) {
+            JSONObject item = posts.optJSONObject(i);
+            if (item != null && item.optLong("id") > 0L) {
+                byId.put(item.optLong("id"), item);
             }
         }
-        if (postIds.isEmpty()) {
-            throw new IOException("Linux.do 接口未返回有效楼层编号。");
-        }
-
-        String topicId = firstNonEmpty(topicIdFromUrl(topicUrl), topicIdFromUrl(jsonUrl));
-        String postsUrl = postsJsonUrlForTopic(topicId, postIds);
-        if (postsUrl.isEmpty()) {
-            throw new IOException("Linux.do 帖子链接缺少 topic id。");
-        }
-        JSONObject postsRoot = NetworkClient.getJsonObject(postsUrl, topicUrl);
-        JSONObject postsStream = postsRoot.optJSONObject("post_stream");
-        if (postsStream == null || postsStream.optJSONArray("posts") == null) {
-            throw new IOException("Linux.do 接口未返回有效帖子数据。");
-        }
-        return parseTopicFromJson(
-                postsRoot,
-                topicUrl,
-                actualPage,
-                actualPage < lastPage,
-                topicTitle(root),
-                lastPage
-        );
     }
 
     static List<TopicSummary> parseTopicsFromJson(JSONObject root, BoardDefinition board) {
@@ -406,8 +433,7 @@ public final class LinuxDoConnector implements ForumConnector {
                 url,
                 pageNumber,
                 streamIds(root).length() > pageNumber * (long) POSTS_PAGE_SIZE,
-                topicTitle(root),
-                topicPageCount(root)
+                topicTitle(root)
         );
     }
 
@@ -418,15 +444,15 @@ public final class LinuxDoConnector implements ForumConnector {
             boolean hasMore,
             String titleFallback
     ) {
-        return parseTopicFromJson(root, url, pageNumber, hasMore, titleFallback, topicPageCount(root));
-    }
-
-    private static TopicDetail parseTopicFromJson(JSONObject root, String url, int pageNumber,
-            boolean hasMore, String titleFallback, int lastPage) {
         String title = firstNonEmpty(topicTitle(root), titleFallback);
-        List<Post> posts = new ArrayList<>();
         JSONObject stream = root.optJSONObject("post_stream");
         JSONArray array = stream == null ? null : stream.optJSONArray("posts");
+        return parseTopicPage(array, title, url, pageNumber, hasMore, topicPageCount(root));
+    }
+
+    private static TopicDetail parseTopicPage(JSONArray array, String title, String url, int pageNumber,
+            boolean hasMore, int lastPage) {
+        List<Post> posts = new ArrayList<>();
         if (array == null) {
             return new TopicDetail(title.isEmpty() ? "帖子详情" : title, url, posts, pageNumber, false);
         }
@@ -437,6 +463,7 @@ public final class LinuxDoConnector implements ForumConnector {
                 posts.add(post);
             }
         }
+        if (!hasMore && posts.size() < array.length()) { lastPage = 0; }
         // Stream positions are page offsets; post_number may have gaps and is not an offset.
         return new TopicDetail(title.isEmpty() ? "帖子详情" : title, url, posts, pageNumber,
                 hasMore, lastPage, 0);
@@ -548,8 +575,8 @@ public final class LinuxDoConnector implements ForumConnector {
         if (url == null) {
             return "";
         }
-        Matcher matcher = TOPIC_ID.matcher(url);
-        return matcher.find() ? matcher.group(1) : "";
+        Matcher matcher = TOPIC_PATH.matcher(absoluteLinuxDoUrl(url));
+        return matcher.matches() ? matcher.group(2) : "";
     }
 
     static List<String> jsonUrlsForTopic(String url) {
@@ -581,29 +608,8 @@ public final class LinuxDoConnector implements ForumConnector {
     }
 
     static String jsonUrlForTopic(String url) {
-        String value = absoluteLinuxDoUrl(url);
-        if (value.isEmpty()) {
-            return "";
-        }
-
-        int fragment = value.indexOf('#');
-        if (fragment >= 0) {
-            value = value.substring(0, fragment);
-        }
-        int query = value.indexOf('?');
-        if (query >= 0) {
-            value = value.substring(0, query);
-        }
-        while (value.endsWith("/")) {
-            value = value.substring(0, value.length() - 1);
-        }
-        if (value.endsWith(".json")) {
-            return value;
-        }
-        if (topicIdFromUrl(value).isEmpty()) {
-            return "";
-        }
-        return value + ".json";
+        Matcher matcher = TOPIC_PATH.matcher(absoluteLinuxDoUrl(url));
+        return matcher.matches() ? matcher.group(1) + ".json" : "";
     }
 
     static String rssUrlForTopic(String url) {

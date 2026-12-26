@@ -89,7 +89,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        reloadShortcutGroups();
         Object retained = getLastNonConfigurationInstance();
         if (retained instanceof FeedState) {
             FeedState state = (FeedState) retained;
@@ -101,10 +100,11 @@ public final class MainActivity extends Activity {
             scrollPositions.putAll(state.positions);
             loadedTargets.addAll(state.loaded);
             failedTargets.addAll(state.failed);
-            SubscriptionGroup restored = groupById(state.selectedId);
-            if (restored != null) { selectedGroup = restored; }
-        } else if (savedInstanceState == null) {
-            selectedGroup = SubscriptionStore.defaultGroup(this);
+        }
+        reloadShortcutGroups();
+        if (savedInstanceState == null && retained == null) {
+            SubscriptionGroup initial = groupById(SubscriptionStore.defaultGroupId(this));
+            if (initial != null) { selectedGroup = initial; }
         }
         setContentView(createContentView());
         // Starting the activity restores a selection. Only a group gesture or Refresh loads it.
@@ -147,7 +147,6 @@ public final class MainActivity extends Activity {
         final Map<String, int[]> positions;
         final Set<String> loaded;
         final Set<String> failed;
-        final String selectedId;
 
         FeedState(MainActivity activity) {
             cache = new HashMap<>(activity.topicCache);
@@ -160,7 +159,6 @@ public final class MainActivity extends Activity {
             failed = new HashSet<>(activity.failedTargets);
             // Let the user explicitly retry requests interrupted by a configuration change.
             failed.addAll(activity.loadingTargets);
-            selectedId = activity.selectedGroup == null ? "" : activity.selectedGroup.id;
         }
     }
 
@@ -352,7 +350,8 @@ public final class MainActivity extends Activity {
     }
 
     private void saveScrollPosition() {
-        if (!renderedKey.isEmpty() && topicListView != null) {
+        if (!renderedKey.isEmpty() && topicListView != null && topicListView.getVisibility() == View.VISIBLE
+                && isCurrentConfiguration(renderedKey)) {
             View first = topicListView.getChildAt(0);
             if (first != null) {
                 scrollPositions.put(renderedKey, new int[]{topicListView.getFirstVisiblePosition(), first.getTop()});
@@ -413,8 +412,7 @@ public final class MainActivity extends Activity {
         }
         String key = groupKey(group);
         if (loadingTargets.contains(key)) { return; }
-        int targetCount = !loadMore ? INITIAL_TOPIC_TARGET
-                : failedTargets.contains(key) ? currentTopicTarget(key) : nextTopicTarget(key);
+        int targetCount = loadMore ? topicTargets.getOrDefault(key, INITIAL_TOPIC_TARGET) : INITIAL_TOPIC_TARGET;
         List<TopicSummary> cached = topicCache.get(key);
         if (loadMore && !failedTargets.contains(key) && cached != null && cached.size() >= MAX_TOPIC_TARGET) {
             targetHasMore.put(key, false);
@@ -424,7 +422,7 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        // A retry (including after rotation) should resume the same batch, not request another 120.
+        // Keep the in-flight target until this batch completes, including across rotation.
         topicTargets.put(key, targetCount);
         loadingTargets.add(key);
         failedTargets.remove(key);
@@ -450,7 +448,8 @@ public final class MainActivity extends Activity {
                         key,
                         group.name,
                         result,
-                        loadMore
+                        loadMore,
+                        targetCount
                 ));
             } catch (Exception error) {
                 mainHandler.post(() -> applyLoadFailure(key, group.name, error.getMessage()));
@@ -462,7 +461,8 @@ public final class MainActivity extends Activity {
             String key,
             String name,
             TimelineFeedAggregator.Result result,
-            boolean loadMore
+            boolean loadMore,
+            int requested
     ) {
         if (destroyed) { return; }
         loadingTargets.remove(key);
@@ -472,21 +472,38 @@ public final class MainActivity extends Activity {
             verificationSites.put(key, result.verificationSiteId);
         }
         if (failed) { failedTargets.add(key); } else { failedTargets.remove(key); loadedTargets.add(key); }
+        topicTargets.put(key, FeedCachePolicy.nextTarget(requested, result.topics.size(), failed,
+                TOPIC_LOAD_STEP, MAX_TOPIC_TARGET));
         targetHasMore.put(key, result.hasMore && result.topics.size() < MAX_TOPIC_TARGET);
-        List<TopicSummary> updated = FeedCachePolicy.updated(topicCache.get(key), result.topics, failed);
+        List<TopicSummary> previous = topicCache.get(key);
+        List<TopicSummary> updated = FeedCachePolicy.updated(previous, result.topics, failed);
         if (updated.size() > MAX_TOPIC_TARGET) {
             updated = new ArrayList<>(updated.subList(0, MAX_TOPIC_TARGET));
         }
+        boolean selected = key.equals(targetKey());
+        if (selected) { saveScrollPosition(); }
+        int[] position = scrollPositions.get(key);
+        if ((!loadMore && !failed) || previous == null || updated.isEmpty()) {
+            scrollPositions.remove(key);
+            position = null;
+        } else if (position != null) {
+            int index = FeedCachePolicy.positionAfterMerge(previous, position[0], updated);
+            position = new int[]{index, position[1]};
+            scrollPositions.put(key, position);
+        }
         topicCache.put(key, updated);
         updateLoadingControls();
-        if (!key.equals(targetKey())) {
+        if (!selected) {
             return;
         }
 
         topics.clear();
         topics.addAll(updated);
         adapter.notifyDataSetChanged();
-        if (!loadMore && !failed) { topicListView.setSelection(0); }
+        if (position == null) { topicListView.setSelection(0); }
+        else if (position[0] != topicListView.getFirstVisiblePosition()) {
+            topicListView.setSelectionFromTop(position[0], position[1]);
+        }
 
         if (failed) {
             int message = !result.topics.isEmpty() ? R.string.feed_partial
@@ -641,7 +658,8 @@ public final class MainActivity extends Activity {
     private void reloadShortcutGroups() {
         shortcutGroups.clear();
         shortcutGroups.addAll(SubscriptionStore.displayGroups(this));
-        selectedGroup = SubscriptionStore.selectedGroup(this);
+        selectedGroup = groupById(SubscriptionStore.selectedGroupId(this));
+        if (selectedGroup == null && !shortcutGroups.isEmpty()) { selectedGroup = shortcutGroups.get(0); }
         Set<String> valid = new HashSet<>();
         for (SubscriptionGroup group : shortcutGroups) { valid.add(groupKey(group)); }
         topicCache.keySet().retainAll(valid);
@@ -737,15 +755,6 @@ public final class MainActivity extends Activity {
             return;
         }
         refreshGroup(selectedGroup, true);
-    }
-
-    private int currentTopicTarget(String key) {
-        Integer current = topicTargets.get(key);
-        return current == null ? INITIAL_TOPIC_TARGET : current;
-    }
-
-    private int nextTopicTarget(String key) {
-        return Math.min(MAX_TOPIC_TARGET, currentTopicTarget(key) + TOPIC_LOAD_STEP);
     }
 
     private int pagesForTarget(int targetCount) {

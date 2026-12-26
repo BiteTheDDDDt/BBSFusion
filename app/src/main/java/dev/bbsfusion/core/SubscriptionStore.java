@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -47,9 +48,21 @@ public final class SubscriptionStore {
         try {
             JSONArray array = new JSONArray(raw);
             List<SubscriptionGroup> groups = new ArrayList<>();
+            boolean complete = true;
             for (int i = 0; i < array.length(); i++) {
-                groups.add(SubscriptionGroup.fromJson(array.getJSONObject(i)));
+                try {
+                    JSONObject item = array.getJSONObject(i);
+                    SubscriptionGroup group = SubscriptionGroup.fromJson(item);
+                    groups.add(group);
+                    JSONArray boards = item.optJSONArray("boards");
+                    if (boards == null || boards.length() != group.boards.size()) { complete = false; }
+                } catch (JSONException ignored) {
+                    complete = false;
+                }
             }
+            // A partially readable group can resemble an obsolete default. Don't migrate it
+            // or overwrite the original data with an incomplete recovery.
+            if (!complete) { return groups.isEmpty() ? defaultGroups() : repairGroupBoardNames(groups); }
             boolean migrateLegacyDefaults = prefs.getInt(KEY_SCHEMA_VERSION, 0) < SCHEMA_VERSION;
             List<SubscriptionGroup> normalized = repairGroupBoardNames(normalizeGroups(groups, migrateLegacyDefaults));
             if (normalized != groups || migrateLegacyDefaults) {
@@ -58,10 +71,7 @@ public final class SubscriptionStore {
             ensureSelectedGroupExists(prefs, normalized, groups);
             return normalized;
         } catch (JSONException ignored) {
-            List<SubscriptionGroup> defaults = defaultGroups();
-            saveGroups(prefs, defaults);
-            ensureSelectedGroupExists(prefs, defaults);
-            return defaults;
+            return defaultGroups();
         }
     }
 
@@ -104,18 +114,16 @@ public final class SubscriptionStore {
     }
 
     static List<BoardDefinition> loadBoardCatalog(SharedPreferences prefs) {
-        List<BoardDefinition> cached = new ArrayList<>();
         String raw = prefs.getString(KEY_BOARD_CATALOG, "[]");
+        JSONArray array;
         try {
-            JSONArray array = new JSONArray(raw == null ? "[]" : raw);
-            for (int i = 0; i < array.length(); i++) {
-                cached.add(BoardDefinition.fromJson(array.getJSONObject(i)));
-            }
+            array = new JSONArray(raw == null ? "[]" : raw);
         } catch (JSONException ignored) {
-            // The built-in directory is still usable if an older cache cannot be read.
+            return BoardCatalog.builtInBoards();
         }
+        List<BoardDefinition> cached = BoardDefinition.readBoards(array);
         List<BoardDefinition> repaired = repairBoardNames(cached, knownBoards());
-        if (repaired != cached) {
+        if (repaired != cached && cached.size() == array.length()) {
             saveBoardCatalog(prefs, repaired);
         }
         return BoardCatalog.merge(BoardCatalog.builtInBoards(), repaired);
@@ -199,7 +207,10 @@ public final class SubscriptionStore {
     }
 
     public static void setSelectedGroupId(Context context, String groupId) {
-        prefs(context).edit().putString(KEY_SELECTED_GROUP, groupId).apply();
+        SharedPreferences prefs = prefs(context);
+        if (!groupId.equals(prefs.getString(KEY_SELECTED_GROUP, null))) {
+            prefs.edit().putString(KEY_SELECTED_GROUP, groupId).apply();
+        }
     }
 
     public static String defaultGroupId(Context context) {
@@ -408,16 +419,21 @@ public final class SubscriptionStore {
             return;
         }
         String selectedId = prefs.getString(KEY_SELECTED_GROUP, S1_GROUP_ID);
-        String defaultId = defaultGroupId(prefs);
+        String savedDefault = prefs.getString(KEY_DEFAULT_GROUP, null);
+        String defaultId = savedDefault == null ? selectedId : savedDefault;
+        boolean missingSelection = indexOfGroup(groups, selectedId) < 0;
+        boolean missingDefault = indexOfGroup(groups, defaultId) < 0;
+        if (!missingSelection && !missingDefault && savedDefault != null) { return; }
         SharedPreferences.Editor editor = prefs.edit();
-        if (indexOfGroup(groups, selectedId) < 0) {
+        if (missingSelection) {
             editor.putString(KEY_SELECTED_GROUP, replacementGroupId(selectedId, previousGroups, groups));
         }
-        if (indexOfGroup(groups, defaultId) < 0) {
-            defaultId = replacementGroupId(defaultId, previousGroups, groups);
-        }
         // Pin the migrated default once; later browsing must not change the startup preference.
-        editor.putString(KEY_DEFAULT_GROUP, defaultId).apply();
+        if (savedDefault == null || missingDefault) {
+            editor.putString(KEY_DEFAULT_GROUP, missingDefault
+                    ? replacementGroupId(defaultId, previousGroups, groups) : defaultId);
+        }
+        editor.apply();
     }
 
     private static String replacementGroupId(String removedId, List<SubscriptionGroup> previousGroups,

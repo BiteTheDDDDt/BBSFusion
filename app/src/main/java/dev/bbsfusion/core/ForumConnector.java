@@ -28,6 +28,11 @@ public interface ForumConnector {
 
     TopicDetail fetchTopic(String url) throws IOException;
 
+    /** Some sites expose web pages, others use a single URL for the entire topic. */
+    default String originalTopicUrl(String url, int page) {
+        return url;
+    }
+
     default TopicDetail fetchTopicPage(String url, int page) throws IOException {
         if (page <= 1) {
             return fetchTopic(url);
